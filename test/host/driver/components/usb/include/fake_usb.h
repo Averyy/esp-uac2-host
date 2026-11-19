@@ -83,6 +83,15 @@ void fake_usb_detach(void);
 /** Feedback reported on the feedback endpoint, 16.16 samples/frame (default 48.0). */
 void fake_usb_set_feedback_q16(uint32_t q16);
 
+/**
+ * Attach the next device at high speed (call after fake_usb_reset(), before
+ * fake_usb_attach()): usb_host_device_info() reports USB_SPEED_HIGH, periodic
+ * endpoints count 125 us microframes, capture sends 36 bytes per microframe,
+ * and the feedback endpoint reports samples per microframe (6.0 at 48 kHz;
+ * fake_usb_set_feedback_q16() sets that raw value).
+ */
+void fake_usb_set_high_speed(bool high_speed);
+
 /** The next feedback packets complete with this packet status (e.g. SKIPPED). */
 void fake_usb_set_feedback_packet_status(usb_transfer_status_t status, int count);
 
@@ -166,6 +175,16 @@ uint16_t fake_usb_feedback_mps_config(uint16_t fb_mps, uint8_t *out, uint16_t ou
 
 /** Copy of the captured miniDSP configuration descriptor. Returns its length. */
 uint16_t fake_usb_minidsp_config(uint8_t *out, uint16_t out_size);
+
+/**
+ * The miniDSP configuration as an XMOS device presents it at high speed: data
+ * endpoints at data_b_interval with wMaxPacketSize sized for 49 frames per ms
+ * over that interval (42 bytes for 24-bit stereo at bInterval 1),
+ * extra_transactions in wMaxPacketSize bits 11..12, and the feedback endpoint
+ * at fb_b_interval. Returns the length written, 0 if it does not fit.
+ */
+uint16_t fake_usb_hs_config(uint8_t data_b_interval, uint8_t fb_b_interval, uint8_t extra_transactions,
+                            uint8_t *out, uint16_t out_size);
 
 /**
  * The captured miniDSP configuration followed by a USB-MIDI function whose

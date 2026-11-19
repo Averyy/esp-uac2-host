@@ -1,5 +1,5 @@
-| Supported Targets | ESP32-S3 |
-| ----------------- | -------- |
+| Supported Targets | ESP32-S3 | ESP32-P4 |
+| ----------------- | -------- | -------- |
 
 # UAC2 basic playback example
 
@@ -17,6 +17,7 @@ It demonstrates:
 ### Hardware Required
 
 - An ESP32-S3 board with USB OTG host support. On the ESP32-S3-DevKitC-1, bridge the `USB-OTG` solder pads on the back so the OTG port supplies 5 V; without it nothing enumerates, even self-powered devices.
+- Or an ESP32-P4 board whose USB 2.0 High Speed OTG port supplies 5 V in host mode (experimental: the driver's High Speed support is not yet verified on hardware). On the Waveshare ESP32-P4-ETH that port is the 4-pin MX1.25 header labelled USB (5 V, D-, D+, GND), not the Type-C connector.
 - A UAC 2.0 playback device with a 48 kHz / 24-bit stereo format carried in 3-byte samples (USB DAC, audio interface, miniDSP processor)
 - A USB cable or adapter for the device
 
@@ -36,7 +37,7 @@ idf.py create-project-from-example "averyy/usb_host_uac2^0.2.0:basic_playback"
 ### Build and Flash
 
 ```sh
-idf.py set-target esp32s3
+idf.py set-target esp32s3   # or esp32p4
 idf.py build
 idf.py -p PORT flash monitor
 ```

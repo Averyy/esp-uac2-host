@@ -45,10 +45,11 @@ _Static_assert(UAC2_CTRL_XFER_MAX_SIZE >= 2 + UAC2_MAX_SAMPLE_RATE_RANGES * 12,
                "UAC2_CTRL_XFER_MAX_SIZE too small for a sample-rate GET_RANGE request");
 
 // The USB Host HCD spreads an isochronous URB of N packets over
-// N * 2^(bInterval-1) frames and asserts that this fits its 64-entry ISOC
-// descriptor list minus a 3-frame scheduling margin (hcd_dwc.c
-// XFER_LIST_LEN_ISOC / XFER_LIST_ISOC_MARGIN). Endpoints that exceed it must
-// be rejected before submission or the host aborts.
+// N * 2^(bInterval-1) frames (full speed) or microframes (high speed) and
+// asserts that this fits its 64-entry ISOC descriptor list minus a 3-entry
+// scheduling margin (hcd_dwc.c XFER_LIST_LEN_ISOC / XFER_LIST_ISOC_MARGIN).
+// Endpoints that exceed it must be rejected before submission or the host
+// aborts.
 #define UAC2_HCD_ISOC_MAX_FRAMES        (64 - 3)
 
 // Endpoint bmAttributes bits 3..2: synchronization type (uac2_ep_sync_type_t)
@@ -105,6 +106,8 @@ typedef struct uac2_device {
     // Control transfer (shared across all interfaces on this device)
     usb_transfer_t *ctrl_xfer;
     uint8_t ep0_mps;                    // bMaxPacketSize0
+    bool high_speed;                    // attached at high speed: periodic endpoints
+                                        // count 125 us microframes, not 1 ms frames
     bool ep0_recovering;                // last control transfer failed; protected by ctrl_mutex
     SemaphoreHandle_t ctrl_xfer_done;   // given once per completed submission
     SemaphoreHandle_t ctrl_mutex;
@@ -172,9 +175,17 @@ typedef struct uac2_interface {
     uint8_t  sub_slot_size;
     uint16_t packet_size;
 
+    // Packet timing (set during device_start): one data packet every
+    // data_interval frames (full speed) or microframes (high speed)
+    uint32_t pkts_per_sec;
+    uint8_t  data_interval;
+    uint8_t  pkts_per_urb;
+
     // Data endpoint
     uint8_t  ep_addr;
-    uint16_t ep_mps;
+    uint16_t ep_mps;                // bytes per packet: wMaxPacketSize bits 0..10. The
+                                    // USB Host Library runs one transaction per microframe,
+                                    // so high-bandwidth bits 11..12 add nothing
     uint8_t  ep_sync_type;          // uac2_ep_sync_type_t
     bool interface_claimed;
 
@@ -184,11 +195,14 @@ typedef struct uac2_interface {
                                     // wMaxPacketSize (ESP-IDF rejects ISOC IN requests that are
                                     // not a multiple of it)
     usb_transfer_t *fb_xfer;
-    atomic_uint fb_value;           // 16.16 feedback
-    uint32_t nominal_fb;            // 16.16 samples/frame implied by sample_rate
+    atomic_uint fb_value;           // 16.16 feedback, samples per data packet
+    atomic_uint fb_per_ms;          // the same per 1 ms, for get_feedback(): written with
+                                    // fb_value so a reader never pairs it with another
+                                    // stream's packet timing
+    uint32_t nominal_fb;            // 16.16 samples per data packet implied by sample_rate
     uint32_t fb_accumulator;        // fractional samples carried between packets: 16.16 with a
-                                    // feedback EP, sample_freq % 1000 units without (see
-                                    // tx_next_packet_samples); callback context only
+                                    // feedback EP, sample_freq % pkts_per_sec units without
+                                    // (see tx_next_packet_samples); callback context only
 
     // Isochronous URBs
     usb_transfer_t *xfer[UAC2_NUM_ISOC_URBS];
@@ -1014,15 +1028,17 @@ static void stream_tx_urb_done(uac2_iface_t *iface, usb_transfer_t *xfer)
  * Sample frames for the next playback packet. With a feedback endpoint, follow
  * the device's reported rate (nominal until the first report). Without one the
  * endpoint is adaptive or synchronous (start refuses fractional rates on async
- * endpoints without feedback), so send exactly sample_freq / 1000 per frame.
+ * endpoints without feedback), so send exactly sample_freq / pkts_per_sec per
+ * packet.
  */
 static uint32_t tx_next_packet_samples(uac2_iface_t *iface, uint32_t max_samples)
 {
     if (iface->fb_ep_addr == 0) {
-        return uac2_tx_next_nominal_samples(iface->sample_rate, &iface->fb_accumulator,
-                                            max_samples);
+        return uac2_tx_next_nominal_samples(iface->sample_rate, iface->pkts_per_sec,
+                                            &iface->fb_accumulator, max_samples);
     }
-    uint32_t rate_q16 = uac2_tx_rate_q16(iface->nominal_fb, atomic_load(&iface->fb_value));
+    uint32_t rate_q16 = uac2_tx_rate_q16(iface->nominal_fb, atomic_load(&iface->fb_value),
+                                         iface->pkts_per_sec);
     return uac2_tx_next_packet_samples(rate_q16, &iface->fb_accumulator, max_samples);
 }
 
@@ -1244,12 +1260,16 @@ static void feedback_urb_done(uac2_iface_t *iface, usb_transfer_t *xfer)
         if (actual > 4) actual = 4;  // a longer report is read as 16.16, as Linux does
         uint32_t fb_q16;
         if (uac2_feedback_decode_q16(xfer->data_buffer, actual, &fb_q16)) {
-            atomic_store(&iface->fb_value, fb_q16);
+            // Per frame (full speed) or microframe (high speed) to per data packet
+            uint32_t per_pkt = uac2_feedback_per_packet_q16(fb_q16, iface->data_interval);
+            atomic_store(&iface->fb_value, per_pkt);
+            atomic_store(&iface->fb_per_ms,
+                         uac2_per_packet_to_per_ms_q16(per_pkt, iface->pkts_per_sec));
         }
 
         {
-            uint32_t fb_log = atomic_load(&iface->fb_value);
-            ESP_LOGD(TAG, "Feedback: %" PRIu32 ".%04" PRIu32 " Hz",
+            uint32_t fb_log = atomic_load(&iface->fb_per_ms);
+            ESP_LOGD(TAG, "Feedback: %" PRIu32 ".%04" PRIu32 " samples/ms",
                      (uint32_t)(fb_log >> 16),
                      (uint32_t)((fb_log & 0xFFFF) * 10000 / 65536));
         }
@@ -1356,6 +1376,11 @@ static int find_matching_as_ifaces(const uac2_device_info_t *info,
  * configured a FIFO split with room for both; the HCD then refuses any
  * endpoint that does not fit when the interface is claimed. Caller must hold
  * dev->stream_mutex, so a sibling's start cannot be half-way through.
+ *
+ * Not applied on the ESP32-P4: its high-speed controller's 4 KB FIFO holds
+ * both directions with the presets, and on its full-speed controller (the
+ * S3's FIFO size, selected through usb_host_config_t.peripheral_map) the
+ * HCD's admission check refuses the endpoint that does not fit.
  */
 static bool device_has_opposite_direction_stream(const uac2_iface_t *iface)
 {
@@ -1428,20 +1453,41 @@ static bool device_has_stream_at_other_rate(const uac2_iface_t *iface, uint32_t 
 }
 
 /**
- * The HCD schedules an isochronous packet every 2^(bInterval-1) frames.
- * Audio data endpoints must be 1 at full speed (one packet per 1 ms frame,
- * which the packet sizing assumes); the URB must also fit the HCD ISOC list.
+ * The HCD schedules an isochronous packet every 2^(bInterval-1) frames (full
+ * speed) or microframes (high speed); a URB of num_packets must fit its ISOC
+ * list.
  */
-static bool iso_ep_interval_supported(uint8_t b_interval, int num_packets, bool is_data_ep)
+static bool iso_ep_interval_supported(uint8_t b_interval, uint32_t num_packets)
 {
-    if (b_interval < 1 || b_interval > 16) {
+    uint32_t interval = uac2_iso_interval(b_interval);
+    return interval != 0 && num_packets != 0 &&
+           interval * num_packets <= UAC2_HCD_ISOC_MAX_FRAMES;
+}
+
+/**
+ * Packet timing of a data endpoint with this bInterval at the device's speed.
+ * Full speed needs bInterval 1: one packet per 1 ms frame, the 1 ms service
+ * interval the full-speed driver has always used. High speed takes any
+ * interval whose single packet fits the HCD's ISOC list (bInterval 1..6).
+ * False if the endpoint can't be served.
+ */
+static bool data_ep_timing(bool high_speed, uint8_t b_interval, uint32_t *interval,
+                           uint32_t *pkts_per_sec, uint32_t *pkts_per_urb)
+{
+    uint32_t s = uac2_iso_interval(b_interval);
+    if (s == 0 || (!high_speed && s != 1)) {
         return false;
     }
-    if (is_data_ep && b_interval != 1) {
+    uint32_t n = uac2_iso_packets_per_urb(UAC2_NUM_PACKETS_PER_URB, high_speed, s,
+                                          UAC2_HCD_ISOC_MAX_FRAMES);
+    uint32_t pps = uac2_iso_packets_per_sec(high_speed, s);
+    if (n == 0 || pps == 0 || !iso_ep_interval_supported(b_interval, n)) {
         return false;
     }
-    uint32_t frames = (1u << (b_interval - 1)) * (uint32_t)num_packets;
-    return frames <= UAC2_HCD_ISOC_MAX_FRAMES;
+    *interval = s;
+    *pkts_per_sec = pps;
+    *pkts_per_urb = n;
+    return true;
 }
 
 /**
@@ -1453,32 +1499,41 @@ static inline uint16_t ep_mps_bytes(uint16_t w_max_packet_size)
     return w_max_packet_size & 0x7FF;
 }
 
+/** wMaxPacketSize bits 11..12: extra transactions per microframe (high speed). */
+static inline uint8_t ep_extra_transactions(uint16_t w_max_packet_size)
+{
+    return (w_max_packet_size >> 11) & 0x03;
+}
+
 /**
  * An asynchronous sink runs its own clock, so a fractional rate needs its
  * feedback to stay in step. Adaptive and synchronous sinks follow the host's
- * frame timing and play the nominal 44/45-frame pattern without feedback.
- * Endpoints that declare no synchronization type are treated as asynchronous.
+ * bus timing and play the nominal pattern (44/45 frames at 44.1 kHz on full
+ * speed) without feedback. A rate is fractional when packets carry a varying
+ * sample count: 44.1 kHz always, 48 kHz never at these intervals. Endpoints
+ * that declare no synchronization type are treated as asynchronous.
  */
 static bool fractional_playback_requires_feedback(uac2_stream_dir_t dir,
                                                   uint8_t fb_ep_addr,
                                                   uac2_ep_sync_type_t sync_type,
-                                                  uint32_t sample_rate)
+                                                  uint32_t sample_rate,
+                                                  uint32_t pkts_per_sec)
 {
     return dir == UAC2_STREAM_TX &&
            fb_ep_addr == 0 &&
            sync_type != UAC2_EP_SYNC_ADAPTIVE &&
            sync_type != UAC2_EP_SYNC_SYNC &&
            sample_rate > 0 &&
-           (sample_rate % 1000) != 0;
+           (pkts_per_sec == 0 || (sample_rate % pkts_per_sec) != 0);
 }
 
-static uint16_t calc_packet_size(uint32_t sample_rate, uint8_t channels,
-                                 uint8_t sub_slot_size)
+static uint16_t calc_packet_size(uint32_t sample_rate, uint32_t pkts_per_sec,
+                                 uint8_t channels, uint8_t sub_slot_size)
 {
     // 64-bit: an absurd sample_freq with a many-channel descriptor would
     // otherwise wrap to a small size that passes the MPS check
-    uint64_t samples_per_frame = ((uint64_t)sample_rate + 999) / 1000;
-    uint64_t result = samples_per_frame * channels * sub_slot_size;
+    uint64_t samples_per_pkt = ((uint64_t)sample_rate + pkts_per_sec - 1) / pkts_per_sec;
+    uint64_t result = samples_per_pkt * channels * sub_slot_size;
     if (result > UINT16_MAX) {
         ESP_LOGE(TAG, "Packet size overflow: %" PRIu64, result);
         return 0;
@@ -1496,14 +1551,24 @@ static esp_err_t stream_resources_alloc(uac2_iface_t *iface,
     iface->bit_resolution = as->bit_resolution;
     iface->sub_slot_size = as->sub_slot_size;
     iface->ep_addr = as->ep_addr;
-    iface->ep_mps = as->ep_max_packet_size;
+    iface->ep_mps = ep_mps_bytes(as->ep_max_packet_size);
     iface->ep_sync_type = UAC2_EP_SYNC_TYPE(as->ep_attributes);
     iface->fb_ep_addr = as->fb_ep_addr;
     iface->fb_xfer_size = ep_mps_bytes(as->fb_ep_max_packet_size);
     // Use atomic_store (not atomic_init) because the iface struct persists
     // across start/stop cycles. atomic_init on an already-initialized atomic is UB.
+    // check_alt_usable() accepted this interval at the device's speed
+    uint32_t interval = 0, pps = 0, pkts_per_urb = 0;
+    if (!data_ep_timing(iface->parent->high_speed, as->ep_interval, &interval, &pps,
+                        &pkts_per_urb)) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    iface->data_interval = (uint8_t)interval;
+    iface->pkts_per_sec = pps;
+    iface->pkts_per_urb = (uint8_t)pkts_per_urb;
     atomic_store(&iface->fb_value, 0);
-    iface->nominal_fb = uac2_tx_nominal_q16(config->sample_freq);
+    atomic_store(&iface->fb_per_ms, 0);
+    iface->nominal_fb = uac2_tx_nominal_q16(config->sample_freq, pps);
     iface->fb_accumulator = 0;
     atomic_store(&iface->urbs_in_flight, 0);
     atomic_store(&iface->consecutive_errors, 0);
@@ -1516,17 +1581,21 @@ static esp_err_t stream_resources_alloc(uac2_iface_t *iface,
     iface->log_failed_urbs = 0;
     iface->last_issue_log_us = 0;
 
-    iface->packet_size = calc_packet_size(config->sample_freq,
+    iface->packet_size = calc_packet_size(config->sample_freq, pps,
                                           as->nr_channels, as->sub_slot_size);
     if (iface->packet_size == 0 || iface->packet_size > iface->ep_mps) {
         ESP_LOGE(TAG, "Packet size %d invalid (MPS %d)", iface->packet_size, iface->ep_mps);
         return ESP_ERR_INVALID_SIZE;
     }
+    if (iface->parent->high_speed && ep_extra_transactions(as->ep_max_packet_size) != 0) {
+        ESP_LOGI(TAG, "EP 0x%02X allows %d transactions per microframe; using one of %d bytes",
+                 as->ep_addr, 1 + ep_extra_transactions(as->ep_max_packet_size), iface->ep_mps);
+    }
 
     // Ring buffer
     uint32_t rb_size = iface->cfg_buffer_size;
     if (rb_size == 0) {
-        rb_size = iface->packet_size * 100;  // ~100ms
+        rb_size = iface->packet_size * pps / 10;  // ~100ms
     }
     // A capture packet larger than the ring never fits and is dropped; a
     // smaller playback ring cannot fill one packet
@@ -1553,7 +1622,7 @@ static esp_err_t stream_resources_alloc(uac2_iface_t *iface,
     }
 
     // Allocate isochronous URBs
-    int num_pkts = UAC2_NUM_PACKETS_PER_URB;
+    int num_pkts = iface->pkts_per_urb;
     size_t xfer_size = iface->ep_mps * num_pkts;
 
     for (int i = 0; i < UAC2_NUM_ISOC_URBS; i++) {
@@ -1650,7 +1719,7 @@ static esp_err_t stream_resources_free(uac2_iface_t *iface)
 static esp_err_t stream_submit_urbs(uac2_iface_t *iface)
 {
     uac2_device_t *dev = iface->parent;
-    int num_pkts = UAC2_NUM_PACKETS_PER_URB;
+    int num_pkts = iface->pkts_per_urb;
 
     atomic_store(&iface->underrun_bytes, 0);
     atomic_store(&iface->dropped_bytes, 0);
@@ -1738,11 +1807,16 @@ static esp_err_t stream_submit_urbs(uac2_iface_t *iface)
  * wait never wakes it (esp-usb hcd_dwc.c _pipe_cmd_halt(), still in
  * espressif/usb 1.6.0): stop() or suspend() would hang. Teardown lets the URBs
  * finish instead; isochronous URBs complete on schedule even if the device
- * stops answering. The bound covers the data URBs (one packet per frame), the
- * longest feedback interval iso_ep_interval_supported() accepts (32 frames)
- * and scheduling slack.
+ * stops answering. The bound covers the data URBs, the longest feedback
+ * interval iso_ep_interval_supported() accepts (32 frames at full speed, 32
+ * microframes at high speed) and scheduling slack.
  */
-#define UAC2_URB_DRAIN_MS  (UAC2_NUM_ISOC_URBS * UAC2_NUM_PACKETS_PER_URB + 32 + 50)
+static uint32_t stream_drain_ms(const uac2_iface_t *iface)
+{
+    uint32_t pps = iface->pkts_per_sec ? iface->pkts_per_sec : UAC2_FS_FRAMES_PER_SEC;
+    uint32_t data_ms = ((uint32_t)UAC2_NUM_ISOC_URBS * iface->pkts_per_urb * 1000 + pps - 1) / pps;
+    return data_ms + 32 + 50;
+}
 
 /**
  * Get the stream's URBs back, then put the interface in alt 0. The caller has
@@ -1773,7 +1847,7 @@ static esp_err_t stream_quiesce(uac2_iface_t *iface, const char *stage)
 
     start = xTaskGetTickCount();
     while (atomic_load(&iface->urbs_in_flight) > 0 &&
-           (xTaskGetTickCount() - start) < pdMS_TO_TICKS(UAC2_URB_DRAIN_MS)) {
+           (xTaskGetTickCount() - start) < pdMS_TO_TICKS(stream_drain_ms(iface))) {
         poll_delay();
     }
     // Gone: the URBs complete with NO_DEVICE, and requests would time out
@@ -1784,8 +1858,8 @@ static esp_err_t stream_quiesce(uac2_iface_t *iface, const char *stage)
         // A channel error halts the pipe and leaves the URBs queued behind it
         // pending; halting a halted (or idle) pipe returns at once, and the
         // flush hands them back
-        ESP_LOGW(TAG, "%s: %d URBs still in flight after %d ms, halting endpoints",
-                 stage, left, UAC2_URB_DRAIN_MS);
+        ESP_LOGW(TAG, "%s: %d URBs still in flight after %" PRIu32 " ms, halting endpoints",
+                 stage, left, stream_drain_ms(iface));
         if (usb_host_endpoint_halt(dev->dev_hdl, iface->ep_addr) == ESP_OK) {
             usb_host_endpoint_flush(dev->dev_hdl, iface->ep_addr);
             usb_host_endpoint_clear(dev->dev_hdl, iface->ep_addr);
@@ -1876,6 +1950,7 @@ static void stream_reset_runtime_state(uac2_iface_t *iface)
     atomic_store(&iface->consecutive_errors, 0);
     atomic_store(&iface->fb_consecutive_errors, 0);
     atomic_store(&iface->fb_value, 0);
+    atomic_store(&iface->fb_per_ms, 0);
     iface->fb_accumulator = 0;
     atomic_store(&iface->first_frame_us, 0);
     atomic_store(&iface->tx_done_pending, false);
@@ -2734,6 +2809,7 @@ static esp_err_t device_create(uint8_t addr, uac2_device_t **out_dev)
         err = ESP_ERR_NOT_SUPPORTED;
         goto fail;
     }
+    dev->high_speed = usb_info.speed == USB_SPEED_HIGH;
 
     // Parse descriptors
     bool is_uac2 = uac2_parse_config_descriptor(
@@ -2762,7 +2838,7 @@ static esp_err_t device_create(uint8_t addr, uac2_device_t **out_dev)
     // Allocate control transfer
     dev->orphan_node = heap_caps_calloc(1, sizeof(uac2_orphaned_ctrl_t), MALLOC_CAP_DEFAULT);
     if (!dev->orphan_node) { err = ESP_ERR_NO_MEM; goto fail; }
-    // bMaxPacketSize0 is 8, 16, 32 or 64 at full speed (USB 2.0 9.6.1)
+    // bMaxPacketSize0 is 8, 16, 32 or 64 at full speed, 64 at high speed (USB 2.0 9.6.1)
     dev->ep0_mps = dev_desc->bMaxPacketSize0 ? dev_desc->bMaxPacketSize0 : 8;
     err = usb_host_transfer_alloc(sizeof(usb_setup_packet_t) +
                                   ctrl_in_data_size(UAC2_CTRL_XFER_MAX_SIZE, dev->ep0_mps),
@@ -2778,9 +2854,10 @@ static esp_err_t device_create(uint8_t addr, uac2_device_t **out_dev)
     dev->stream_mutex = xSemaphoreCreateMutex();
     if (!dev->stream_mutex) { err = ESP_ERR_NO_MEM; goto fail; }
 
-    ESP_LOGI(TAG, "UAC2 device opened: addr=%d VID=0x%04X PID=0x%04X \"%s\"",
+    ESP_LOGI(TAG, "UAC2 device opened: addr=%d VID=0x%04X PID=0x%04X \"%s\" (%s speed)",
              addr, dev->desc_info.vid, dev->desc_info.pid,
-             dev->desc_info.product[0] ? dev->desc_info.product : "Unknown");
+             dev->desc_info.product[0] ? dev->desc_info.product : "Unknown",
+             dev->high_speed ? "high" : "full");
 
     *out_dev = dev;
     return ESP_OK;
@@ -3544,24 +3621,38 @@ esp_err_t uac2_host_device_get_clock_valid(uac2_host_device_handle_t handle, boo
 static esp_err_t check_alt_usable(const uac2_iface_t *iface, const uac2_as_iface_t *as,
                                   const uac2_host_stream_config_t *config)
 {
-    if (fractional_playback_requires_feedback(iface->dir, as->fb_ep_addr,
+    bool high_speed = iface->parent->high_speed;
+
+    // Endpoint intervals come from the (untrusted) device descriptor and reach
+    // the HCD unmodified through usb_host_interface_claim().
+    uint32_t interval = 0, pps = 0, pkts_per_urb = 0;
+    bool timing_ok = data_ep_timing(high_speed, as->ep_interval, &interval, &pps, &pkts_per_urb);
+    (void)interval;
+    (void)pkts_per_urb;
+
+    // Full speed reports a missing feedback endpoint first, as before high
+    // speed support (one packet per frame); high speed needs the interval to
+    // know which rates are fractional
+    uint32_t rate_pps = timing_ok ? pps : (high_speed ? 0 : UAC2_FS_FRAMES_PER_SEC);
+    if (rate_pps != 0 &&
+        fractional_playback_requires_feedback(iface->dir, as->fb_ep_addr,
                                               UAC2_EP_SYNC_TYPE(as->ep_attributes),
-                                              config->sample_freq)) {
+                                              config->sample_freq, rate_pps)) {
         ESP_LOGE(TAG, "Playback %.2f kHz on alt %d requires a feedback endpoint "
                  "(asynchronous endpoint without one)",
                  config->sample_freq / 1000.0, as->alt_setting);
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    // Endpoint intervals come from the (untrusted) device descriptor and reach
-    // the HCD unmodified through usb_host_interface_claim().
-    if (!iso_ep_interval_supported(as->ep_interval, UAC2_NUM_PACKETS_PER_URB, true)) {
-        ESP_LOGE(TAG, "Data EP 0x%02X bInterval=%d unsupported (full-speed audio requires 1)",
-                 as->ep_addr, as->ep_interval);
+    if (!timing_ok) {
+        ESP_LOGE(TAG, "Data EP 0x%02X bInterval=%d unsupported (%s)",
+                 as->ep_addr, as->ep_interval,
+                 high_speed ? "high-speed audio supports 1 to 6" : "full-speed audio requires 1");
         return ESP_ERR_NOT_SUPPORTED;
     }
+
     if (iface->dir == UAC2_STREAM_TX && as->fb_ep_addr != 0 &&
-        !iso_ep_interval_supported(as->fb_ep_interval, 1, false)) {
+        !iso_ep_interval_supported(as->fb_ep_interval, 1)) {
         ESP_LOGE(TAG, "Feedback EP 0x%02X bInterval=%d unsupported by the USB host controller",
                  as->fb_ep_addr, as->fb_ep_interval);
         return ESP_ERR_NOT_SUPPORTED;
@@ -3705,9 +3796,9 @@ static esp_err_t stream_start_reserved(uac2_iface_t *iface, const uac2_as_iface_
         return err;
     }
 
-    ESP_LOGI(TAG, "%s stream started (pkt_size=%d, ringbuf=%" PRIu32 ")",
+    ESP_LOGI(TAG, "%s stream started (pkt_size=%d, %" PRIu32 " pkts/s, %d per URB, ringbuf=%" PRIu32 ")",
              iface->dir == UAC2_STREAM_TX ? "TX" : "RX",
-             iface->packet_size, iface->ringbuf_size);
+             iface->packet_size, iface->pkts_per_sec, iface->pkts_per_urb, iface->ringbuf_size);
     return ESP_OK;
 }
 
@@ -3941,7 +4032,8 @@ uint32_t uac2_host_device_get_feedback(uac2_host_device_handle_t handle)
     if (!handle) return 0;
     uac2_iface_t *iface = acquire_iface_io_ref(handle);
     if (!iface) return 0;
-    uint32_t feedback = stream_is_live(iface) ? atomic_load(&iface->fb_value) : 0;
+    // Reported per 1 ms at either speed
+    uint32_t feedback = stream_is_live(iface) ? atomic_load(&iface->fb_per_ms) : 0;
     release_iface_io_ref(iface);
     return feedback;
 }
@@ -4003,7 +4095,8 @@ esp_err_t uac2_host_device_get_buffer_status(uac2_host_device_handle_t handle,
         .ring_bytes = queued,
         .ring_capacity = capacity,
         .ring_us = byte_rate ? (uint32_t)(((uint64_t)queued * 1000000) / byte_rate) : 0,
-        .in_flight_us = (uint32_t)urbs * UAC2_NUM_PACKETS_PER_URB * 1000,
+        .in_flight_us = iface->pkts_per_sec ?
+            (uint32_t)((uint64_t)urbs * iface->pkts_per_urb * 1000000 / iface->pkts_per_sec) : 0,
         .underrun_bytes = atomic_load(&iface->underrun_bytes),
         .dropped_bytes = atomic_load(&iface->dropped_bytes),
     };
@@ -4437,7 +4530,8 @@ void uac2_host_device_print_info(uac2_host_device_handle_t handle)
              iface->ep_addr, iface->packet_size,
              iface->ringbuf_size, atomic_load(&iface->urbs_in_flight));
     if (iface->dir == UAC2_STREAM_TX) {
-        ESP_LOGI(TAG, "  Feedback: 0x%08" PRIX32, (uint32_t)atomic_load(&iface->fb_value));
+        ESP_LOGI(TAG, "  Feedback: 0x%08" PRIX32 " per ms",
+                 (uint32_t)atomic_load(&iface->fb_per_ms));
     }
 
     if (locked) xSemaphoreGive(iface->api_mutex);
@@ -4610,7 +4704,7 @@ esp_err_t uac2_host_device_resume(uac2_host_device_handle_t handle)
     }
 
     if (fractional_playback_requires_feedback(iface->dir, iface->fb_ep_addr, iface->ep_sync_type,
-                                              iface->sample_rate)) {
+                                              iface->sample_rate, iface->pkts_per_sec)) {
         release_locked_iface(iface);
         return ESP_ERR_NOT_SUPPORTED;
     }

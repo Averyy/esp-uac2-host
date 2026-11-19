@@ -26,7 +26,9 @@
  *
  * Additional live checks:
  *   - Suspend/resume on an active playback stream
- *   - ESP32-S3 duplex guard (reject opposite-direction stream activation)
+ *   - Duplex: on the ESP32-S3 the guard (reject opposite-direction stream
+ *     activation), or with CONFIG_UAC2_ALLOW_DUPLEX, and on the ESP32-P4,
+ *     playback and capture streaming together
  *   - Restart mid-stream (CONFIG_UAC2_TEST_RESTART_SEC)
  */
 
@@ -51,6 +53,15 @@ static heap_trace_record_t s_heap_trace_records[HEAP_TRACE_RECORDS];
 
 // Static miniDSP descriptor dump for self-test
 #include "minidsp_2x4hd_descriptors.h"
+
+// The ESP32-S3's FIFO presets can't carry playback and capture at once, so the
+// driver refuses the second stream unless CONFIG_UAC2_ALLOW_DUPLEX (with a
+// custom FIFO split). The ESP32-P4's high-speed controller holds both.
+#if CONFIG_UAC2_ALLOW_DUPLEX || !CONFIG_IDF_TARGET_ESP32S3
+#define HARNESS_DUPLEX          1
+#else
+#define HARNESS_DUPLEX          0
+#endif
 
 #define HOST_LIB_TASK_PRIORITY  2
 #define UAC2_TASK_PRIORITY      3
@@ -984,13 +995,14 @@ static void run_live_suspend_resume_check(app_state_t *app)
     ESP_LOGI(TAG, "=== LIVE CHECK: Suspend/resume %s ===", pass ? "PASS" : "FAIL");
 }
 
-#if CONFIG_UAC2_ALLOW_DUPLEX
+#if HARNESS_DUPLEX
 #define DUPLEX_STREAM_SEC   CONFIG_UAC2_DUPLEX_TEST_SEC
 
 /**
- * Playback and capture at once (CONFIG_UAC2_ALLOW_DUPLEX, with the custom FIFO
- * split from app_main): write a tone while draining the capture ring buffer
- * for DUPLEX_STREAM_SEC. Returns whether both streams kept their rate.
+ * Playback and capture at once (on the ESP32-S3 with CONFIG_UAC2_ALLOW_DUPLEX
+ * and the custom FIFO split from usb_host_lib_task(); on the ESP32-P4 with the
+ * presets): write a tone while draining the capture ring buffer for
+ * DUPLEX_STREAM_SEC. Returns whether both streams kept their rate.
  */
 static bool duplex_stream(app_state_t *app, uac2_host_device_handle_t rx_dev, tone_gen_t *gen)
 {
@@ -1102,7 +1114,7 @@ static void restart_task(void *arg)
 static void run_live_duplex_guard_check(app_state_t *app)
 {
     ESP_LOGI(TAG, "");
-#if CONFIG_UAC2_ALLOW_DUPLEX
+#if HARNESS_DUPLEX
     ESP_LOGI(TAG, "=== LIVE CHECK: Duplex streaming (%d s) ===", DUPLEX_STREAM_SEC);
 #else
     ESP_LOGI(TAG, "=== LIVE CHECK: Duplex guard ===");
@@ -1156,7 +1168,7 @@ static void run_live_duplex_guard_check(app_state_t *app)
 
     esp_err_t rx_start_err = uac2_host_device_start(rx_dev, &rx_cfg);
     ESP_LOGI(TAG, "  start RX while TX active: %s", esp_err_to_name(rx_start_err));
-#if CONFIG_UAC2_ALLOW_DUPLEX
+#if HARNESS_DUPLEX
     bool streamed = tx_start_err == ESP_OK && rx_start_err == ESP_OK && duplex_stream(app, rx_dev, &gen);
 #endif
     if (rx_start_err == ESP_OK) {
@@ -1170,7 +1182,7 @@ static void run_live_duplex_guard_check(app_state_t *app)
     }
     close_device_with_retry(rx_dev, "Duplex RX");
 
-#if CONFIG_UAC2_ALLOW_DUPLEX
+#if HARNESS_DUPLEX
     bool pass = app->dev_connected &&
                 streamed &&
                 evt_errors == 0 &&
@@ -2422,9 +2434,10 @@ static void usb_host_lib_task(void *arg)
         .skip_phy_setup = false,
         .intr_flags = ESP_INTR_FLAG_LEVEL1,
     };
-#if CONFIG_UAC2_ALLOW_DUPLEX
+#if CONFIG_UAC2_ALLOW_DUPLEX && CONFIG_IDF_TARGET_ESP32S3
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
-    // Room for playback and capture at once (the bias presets leave IN 128 bytes)
+    // Room for playback and capture at once (the bias presets leave IN 128
+    // bytes). The ESP32-P4's high-speed controller has room with the presets.
     host_config.fifo_settings_custom.nptx_fifo_lines = UAC2_HOST_DUPLEX_FIFO_NPTX_LINES;
     host_config.fifo_settings_custom.ptx_fifo_lines = UAC2_HOST_DUPLEX_FIFO_PTX_LINES;
     host_config.fifo_settings_custom.rx_fifo_lines = UAC2_HOST_DUPLEX_FIFO_RX_LINES;

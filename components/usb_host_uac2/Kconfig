@@ -19,6 +19,11 @@ menu "UAC2 Host Driver"
             3 packets/URB, the HCD pipeline is 9ms — enough to absorb WiFi
             power-save wakeups and task scheduling jitter.
 
+            At high speed (ESP32-P4) a URB covers the same time instead: this
+            many milliseconds of packets (24 packets of 125 us at bInterval 1),
+            at least one packet, and at most 61 microframes, the most the USB
+            Host Library's isochronous list holds.
+
     config UAC2_CTRL_XFER_TIMEOUT_MS
         int "Control transfer timeout (ms)"
         default 5000
@@ -50,6 +55,8 @@ menu "UAC2 Host Driver"
         bool "Allow playback and capture streams at the same time (ESP32-S3)"
         default n
         help
+            Only affects the ESP32-S3; other targets never refuse (the
+            ESP32-P4's high-speed controller has FIFO room for both).
             On ESP32-S3 the driver refuses to start a stream while one in the
             opposite direction runs, because the USB Host Library's FIFO
             presets cannot hold both: the PERIODIC_OUT bias leaves 128 bytes

@@ -87,6 +87,11 @@ extern "C" {
 //   Playback (iso OUT) + feedback (iso IN, 4 bytes) fits; capture (iso IN ~294)
 //   does not. For playback and capture at once, install the USB Host Library
 //   with UAC2_HOST_DUPLEX_FIFO_* (below) and enable CONFIG_UAC2_ALLOW_DUPLEX.
+// ESP32-P4 high-speed controller (4 KB FIFO, 896 lines usable): the
+//   PERIODIC_OUT bias splits it RX 131 / PTX 701 / NPTX 64 lines (espressif/usb
+//   1.6.0, read on a P4), so iso OUT <= 2804, IN <= 516, control OUT <= 256,
+//   and playback and capture run together with the presets. Its full-speed controller has the S3's FIFO size; there the HCD
+//   refuses whichever endpoint does not fit.
 
 /**
  * @brief Flag that starts the stream in a suspended state.
@@ -256,7 +261,9 @@ typedef struct {
     uint8_t  sub_slot_size;            /**< Bytes per sample in the data written/read
                                             (can exceed bit_resolution / 8, e.g. 24 bits in 4) */
     uint32_t sample_freq;              /**< Sample rate in Hz */
-    uint16_t ep_max_packet_size;       /**< Data endpoint max packet size */
+    uint16_t ep_max_packet_size;       /**< Data endpoint max packet size in bytes
+                                            (wMaxPacketSize bits 0..10: at high speed
+                                            one transaction per microframe is used) */
     uint8_t  ep_addr;                  /**< Data endpoint address */
     uint8_t  fb_ep_addr;               /**< Feedback endpoint address (0 if none) */
     uac2_ep_sync_type_t sync_type;     /**< Data endpoint synchronization type */
@@ -270,7 +277,8 @@ typedef struct {
     uint32_t ring_capacity;            /**< Ring buffer size in bytes */
     uint32_t ring_us;                  /**< ring_bytes as duration at the stream's rate */
     uint32_t in_flight_us;             /**< Audio in submitted isochronous URBs, about
-                                            CONFIG_UAC2_NUM_ISOC_URBS * CONFIG_UAC2_NUM_PACKETS_PER_URB ms */
+                                            CONFIG_UAC2_NUM_ISOC_URBS * CONFIG_UAC2_NUM_PACKETS_PER_URB ms
+                                            (see that option for high speed) */
     uint32_t underrun_bytes;           /**< TX: silence sent since start()/resume() because the
                                             ring ran dry after the first written audio (the
                                             start-up silence before it is not counted). Wraps. */
@@ -445,6 +453,10 @@ esp_err_t uac2_host_device_get_clock_valid(uac2_host_device_handle_t dev,
  * data endpoint is asynchronous; adaptive and synchronous endpoints get the
  * exact nominal packet pattern without one.
  *
+ * Data endpoints must have bInterval 1 at full speed (one packet per 1 ms
+ * frame). At high speed (ESP32-P4) bInterval 1 to 6 is served: one packet per
+ * 2^(bInterval-1) microframes of 125 us.
+ *
  * @return ESP_ERR_INVALID_STATE if a stream is already started, the device
  *         was disconnected (close the handle), a previous stream on this
  *         handle was not torn down (stop or close it first), or another
@@ -533,7 +545,9 @@ int64_t uac2_host_device_get_start_time(uac2_host_device_handle_t dev);
 
 /**
  * Get the current feedback value (async playback only).
- * Returns 16.16 fixed-point (samples per frame). 0 if no feedback.
+ * Returns 16.16 fixed-point samples per 1 ms frame (48.0 at 48 kHz) at either
+ * speed: a high-speed device reports per 125 us microframe, which is scaled
+ * by 8. 0 if no feedback.
  *
  * @note Returns 0 if the handle is closing/closed/disconnected.
  */

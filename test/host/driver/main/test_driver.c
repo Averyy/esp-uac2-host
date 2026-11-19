@@ -1828,6 +1828,276 @@ static void test_unplug_during_playback_and_capture(void)
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
 }
 
+
+// ── High speed (ESP32-P4) ────────────────────────────────────────
+
+/**
+ * The miniDSP's descriptors as an XMOS device presents them at high speed,
+ * attached at high speed, with the driver installed.
+ */
+static uint8_t attach_hs_and_install(uint8_t data_b_interval, uint8_t fb_b_interval,
+                                     uint8_t extra_transactions)
+{
+    uint16_t len = fake_usb_hs_config(data_b_interval, fb_b_interval, extra_transactions,
+                                      s_cfg_buf, sizeof(s_cfg_buf));
+    TEST_ASSERT_NOT_EQUAL(0, len);
+    fake_usb_set_high_speed(true);
+    return attach_config_and_install(s_cfg_buf, len);
+}
+
+/**
+ * Play for ms ticks after a 300 ms settle and return the
+ * fake's playback statistics; the stream is stopped and closed after.
+ */
+static fake_usb_stats_t hs_play(uint8_t addr, const uac2_host_stream_config_t *cfg, int ms,
+                                uint32_t *feedback_out, uac2_host_buffer_status_t *bs_out)
+{
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, cfg));
+    writer_t *w = &s_writer;
+    writer_start(w, dev);
+    vTaskDelay(pdMS_TO_TICKS(300));
+    fake_usb_clear_out_stats();
+    vTaskDelay(pdMS_TO_TICKS(ms));
+    fake_usb_stats_t st = fake_usb_stats();
+    if (feedback_out) *feedback_out = uac2_host_device_get_feedback(dev);
+    if (bs_out) TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_get_buffer_status(dev, bs_out));
+    writer_join(w);
+    TEST_ASSERT_EQUAL(ESP_OK, w->end_err);
+    TEST_ASSERT_EQUAL(0, dev_events(UAC2_HOST_DEVICE_EVENT_STREAM_ERROR));
+    TEST_ASSERT_EQUAL(0, st.out_pattern_breaks);
+    TEST_ASSERT_EQUAL(0, st.out_silence_after_data);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL(0, uac2_host_device_get_feedback(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    return st;
+}
+
+static void test_hs_playback_48k_sends_36_byte_microframe_packets(void)
+{
+    uint8_t addr = attach_hs_and_install(1, 4, 0);
+    uint32_t fb = 0;
+    uac2_host_buffer_status_t bs;
+    fake_usb_stats_t st = hs_play(addr, &k_tx_48k, 1000, &fb, &bs);
+    printf("    1 s: %llu packets of %u..%u bytes, feedback 0x%08X per ms, in flight %u us\n",
+           (unsigned long long)st.out_packets, (unsigned)st.out_min_packet,
+           (unsigned)st.out_max_packet, (unsigned)fb, (unsigned)bs.in_flight_us);
+    // One 6-frame packet per 125 us microframe
+    TEST_ASSERT_UINT64_WITHIN(1200, 8000, st.out_packets);
+    TEST_ASSERT_EQUAL(36, st.out_min_packet);
+    TEST_ASSERT_EQUAL(36, st.out_max_packet);
+    TEST_ASSERT_GREATER_THAN(36 * 4000, st.out_nonzero_bytes);
+    // The device reports 6.0 samples per microframe; the API reports per ms
+    TEST_ASSERT_EQUAL_HEX32(0x00300000, fb);
+    // Three URBs of 24 microframes (3 ms) each
+    TEST_ASSERT_TRUE(bs.in_flight_us > 0 && bs.in_flight_us <= 9000);
+    TEST_ASSERT_EQUAL(0, bs.in_flight_us % 3000);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_hs_stream_info_and_timing(void)
+{
+    uint8_t addr = attach_hs_and_install(1, 4, 0);
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+    uac2_host_stream_info_t info;
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_get_stream_info(dev, &info));
+    // 7 frames of 6 bytes per microframe
+    TEST_ASSERT_EQUAL(42, info.ep_max_packet_size);
+    TEST_ASSERT_EQUAL(0x81, info.fb_ep_addr);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_hs_playback_follows_feedback_drift(void)
+{
+    uint8_t addr = attach_hs_and_install(1, 4, 0);
+    // 48.009 kHz (187 ppm fast): 6.001125 samples per microframe
+    fake_usb_set_feedback_q16(q16_from_millihertz(6001125));
+    uint32_t fb = 0;
+    fake_usb_stats_t st = hs_play(addr, &k_tx_48k, 4000, &fb, NULL);
+    double avg = (double)st.out_bytes / 6.0 / (double)st.out_packets;
+    printf("    average %.6f samples/packet over %llu packets (device asks 6.001125), "
+           "feedback %.4f per ms\n", avg, (unsigned long long)st.out_packets, fb / 65536.0);
+    TEST_ASSERT_TRUE(avg > 6.00090 && avg < 6.00135);
+    TEST_ASSERT_EQUAL(36, st.out_min_packet);
+    TEST_ASSERT_EQUAL(42, st.out_max_packet);
+    TEST_ASSERT_TRUE(fb / 65536.0 > 48.0085 && fb / 65536.0 < 48.0095);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_hs_playback_44k1_follows_feedback(void)
+{
+    uint8_t addr = attach_hs_and_install(1, 4, 0);
+    fake_usb_set_feedback_q16(q16_from_millihertz(5512500));   // 44.1 kHz per microframe
+    const uac2_host_stream_config_t cfg = {.channels = 2, .bit_resolution = 24, .sample_freq = 44100};
+    fake_usb_stats_t st = hs_play(addr, &cfg, 2000, NULL, NULL);
+    double avg = (double)st.out_bytes / 6.0 / (double)st.out_packets;
+    printf("    average %.5f samples/packet (want 5.5125)\n", avg);
+    TEST_ASSERT_TRUE(avg > 5.5120 && avg < 5.5130);
+    TEST_ASSERT_EQUAL(30, st.out_min_packet);
+    TEST_ASSERT_EQUAL(36, st.out_max_packet);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+/** bInterval 4 at high speed: one packet per 8 microframes, i.e. per 1 ms. */
+static void test_hs_interval_4_sends_1ms_packets(void)
+{
+    uint8_t addr = attach_hs_and_install(4, 4, 0);
+    uint32_t fb = 0;
+    uac2_host_buffer_status_t bs;
+    fake_usb_stats_t st = hs_play(addr, &k_tx_48k, 1000, &fb, &bs);
+    printf("    1 s: %llu packets of %u..%u bytes, in flight %u us\n",
+           (unsigned long long)st.out_packets, (unsigned)st.out_min_packet,
+           (unsigned)st.out_max_packet, (unsigned)bs.in_flight_us);
+    TEST_ASSERT_UINT64_WITHIN(150, 1000, st.out_packets);
+    TEST_ASSERT_EQUAL(288, st.out_min_packet);
+    TEST_ASSERT_EQUAL(288, st.out_max_packet);
+    // The per-microframe report scaled to the 8-microframe packet
+    TEST_ASSERT_EQUAL_HEX32(0x00300000, fb);
+    TEST_ASSERT_TRUE(bs.in_flight_us > 0 && bs.in_flight_us <= 9000);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+/** The longest interval that fits its packet: bInterval 5, 2 ms packets, one per URB. */
+static void test_hs_interval_5_one_packet_per_urb(void)
+{
+    uint8_t addr = attach_hs_and_install(5, 4, 0);
+    fake_usb_stats_t st = hs_play(addr, &k_tx_48k, 1000, NULL, NULL);
+    TEST_ASSERT_UINT64_WITHIN(80, 500, st.out_packets);
+    TEST_ASSERT_EQUAL(576, st.out_min_packet);
+    TEST_ASSERT_EQUAL(576, st.out_max_packet);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_hs_unservable_interval_refused(void)
+{
+    // bInterval 7 is 64 microframes per packet, more than the HCD's ISOC list holds
+    uint8_t addr = attach_hs_and_install(7, 4, 0);
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, uac2_host_device_start(dev, &k_tx_48k));
+    TEST_ASSERT_EQUAL(0, fake_usb_stats().interfaces_claimed);
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+/** Set wMaxPacketSize of every isochronous OUT data endpoint in a configuration. */
+static void config_set_out_data_mps(uint8_t *cfg, uint16_t len, uint16_t w_max_packet_size)
+{
+    for (uint16_t off = 0; off + 1 < len && cfg[off] >= 2; off += cfg[off]) {
+        uint8_t *d = cfg + off;
+        if (d[1] == USB_B_DESCRIPTOR_TYPE_ENDPOINT && (d[2] & 0x80) == 0 &&
+            (d[3] & 0x03) == 0x01 && (d[3] & 0x30) == 0x00) {
+            d[4] = w_max_packet_size & 0xFF;
+            d[5] = w_max_packet_size >> 8;
+        }
+    }
+}
+
+/**
+ * wMaxPacketSize bits 11..12 ask for extra transactions per microframe. The
+ * USB Host Library programs none, so packets must stay within one
+ * transaction (the fake flags anything larger).
+ */
+static void test_hs_extra_transactions_not_used(void)
+{
+    uint8_t addr = attach_hs_and_install(1, 4, 2);
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+    uac2_host_stream_info_t info;
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_get_stream_info(dev, &info));
+    TEST_ASSERT_EQUAL(42, info.ep_max_packet_size);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+/**
+ * A 36-byte transaction (6 frames, exactly nominal at 48 kHz) with two extra
+ * transactions declared: feedback of 6.1 frames per microframe (within the
+ * 1 sample/ms plausibility window) asks for a 7th frame every tenth packet.
+ * Those must be clamped to the one 36-byte transaction, never sent as 42 bytes
+ * on the strength of the extra transactions.
+ */
+static void test_hs_feedback_clamped_to_one_transaction(void)
+{
+    uint16_t len = fake_usb_hs_config(1, 4, 0, s_cfg_buf, sizeof(s_cfg_buf));
+    TEST_ASSERT_NOT_EQUAL(0, len);
+    config_set_out_data_mps(s_cfg_buf, len, 36 | (2 << 11));
+    fake_usb_set_high_speed(true);
+    uint8_t addr = attach_config_and_install(s_cfg_buf, len);
+    fake_usb_set_feedback_q16(q16_from_millihertz(6100000));
+    fake_usb_stats_t st = hs_play(addr, &k_tx_48k, 500, NULL, NULL);
+    printf("    %llu packets of %u..%u bytes\n", (unsigned long long)st.out_packets,
+           (unsigned)st.out_min_packet, (unsigned)st.out_max_packet);
+    TEST_ASSERT_GREATER_THAN(3000, st.out_packets);
+    TEST_ASSERT_EQUAL(36, st.out_min_packet);
+    TEST_ASSERT_EQUAL(36, st.out_max_packet);
+    TEST_ASSERT_EQUAL(0, fake_usb_stats().invalid_transfers);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_hs_playback_and_capture_together(void)
+{
+    uint8_t addr = attach_hs_and_install(1, 4, 0);
+    uac2_host_device_handle_t tx = open_iface(addr, TX_IFACE);
+    uac2_host_device_handle_t rx = open_iface(addr, RX_IFACE);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(tx, &k_tx_48k));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(rx, &k_rx_48k));
+    writer_t *w = &s_writer;
+    writer_start(w, tx);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    fake_usb_clear_out_stats();
+    int breaks = -1;
+    uint64_t captured = drain_capture(rx, 1000, &breaks);
+    fake_usb_stats_t st = fake_usb_stats();
+    printf("    1 s: %llu bytes captured (%d breaks), %llu playback packets\n",
+           (unsigned long long)captured, breaks, (unsigned long long)st.out_packets);
+    // 36 bytes per microframe each way
+    TEST_ASSERT_UINT64_WITHIN(288 * 150, 288 * 1000, captured);
+    TEST_ASSERT_EQUAL(0, breaks);
+    TEST_ASSERT_UINT64_WITHIN(1200, 8000, st.out_packets);
+    TEST_ASSERT_EQUAL(36, st.out_min_packet);
+    TEST_ASSERT_EQUAL(0, st.out_pattern_breaks);
+    writer_join(w);
+    TEST_ASSERT_EQUAL(ESP_OK, w->end_err);
+    TEST_ASSERT_EQUAL(0, dev_events(UAC2_HOST_DEVICE_EVENT_STREAM_ERROR));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(rx));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(tx));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(rx));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(tx));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static bool disconnected_once(void) { return dev_events(UAC2_HOST_DEVICE_EVENT_DISCONNECTED) >= 1; }
+
+static void test_hs_suspend_resume_and_unplug(void)
+{
+    uint8_t addr = attach_hs_and_install(1, 4, 0);
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+    writer_t *w = &s_writer;
+    writer_start(w, dev);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_suspend(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_resume(dev));
+    fake_usb_clear_out_stats();
+    vTaskDelay(pdMS_TO_TICKS(300));
+    TEST_ASSERT_GREATER_THAN(1500, fake_usb_stats().out_packets);
+    TEST_ASSERT_EQUAL(36, fake_usb_stats().out_min_packet);
+    fake_usb_detach();
+    writer_wait_end(w, 2000);
+    // After a resume the device-gone event can beat the URBs' NO_DEVICE
+    // completions: it ends the writer a moment before it reports DISCONNECTED
+    TEST_ASSERT_TRUE(wait_until(disconnected_once, 1000));
+    TEST_ASSERT_EQUAL(1, dev_events(UAC2_HOST_DEVICE_EVENT_DISCONNECTED));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    TEST_ASSERT_TRUE(wait_until(device_freed, 1000));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+
 static void run_all_tests(void *arg)
 {
     (void)arg;
@@ -1885,6 +2155,17 @@ static void run_all_tests(void *arg)
     RUN_TEST(test_playback_and_capture_together);
     RUN_TEST(test_close_capture_while_playback_runs);
     RUN_TEST(test_unplug_during_playback_and_capture);
+    RUN_TEST(test_hs_playback_48k_sends_36_byte_microframe_packets);
+    RUN_TEST(test_hs_stream_info_and_timing);
+    RUN_TEST(test_hs_playback_follows_feedback_drift);
+    RUN_TEST(test_hs_playback_44k1_follows_feedback);
+    RUN_TEST(test_hs_interval_4_sends_1ms_packets);
+    RUN_TEST(test_hs_interval_5_one_packet_per_urb);
+    RUN_TEST(test_hs_unservable_interval_refused);
+    RUN_TEST(test_hs_extra_transactions_not_used);
+    RUN_TEST(test_hs_feedback_clamped_to_one_transaction);
+    RUN_TEST(test_hs_playback_and_capture_together);
+    RUN_TEST(test_hs_suspend_resume_and_unplug);
     int failures = UNITY_END();
     exit(failures ? 1 : 0);
 }

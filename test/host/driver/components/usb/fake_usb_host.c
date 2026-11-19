@@ -43,7 +43,8 @@ typedef struct fake_xfer {
     bool queued;                // completed, callback not started (in the done queue)
     bool freed_while_queued;    // client freed it early; released when dequeued
     bool hung;                  // control transfer left unanswered
-    uint64_t due_frame;
+    uint64_t due_frame;         // bus slot it completes in: frame at full speed, microframe at high
+    uint16_t interval;          // endpoint's 2^(bInterval-1) slots per packet
     bool is_feedback;
     uint16_t fb_mps;            // feedback endpoint wMaxPacketSize (3: answers in 10.14)
     bool is_out_data;
@@ -61,7 +62,7 @@ typedef struct {
     uint8_t claimed_alt[MAX_IFACES];
     uint8_t dev_alt[MAX_IFACES];        // alt setting the device runs (last SET_INTERFACE)
     bool halted[32];
-    uint64_t ep_next_frame[32];   // URBs on one endpoint run back to back, as in the HCD
+    uint64_t ep_next_frame[32];   // URBs on one endpoint run back to back, as in the HCD (bus slots)
     int ctrl_retire_pending;      // completed control transfers not yet retired (IDF 5.x order)
     int ep_busy[32];              // completions whose callbacks have not returned (usb_host.c
                                   // num_urb_inflight); kept per endpoint, never in the transfer
@@ -90,8 +91,15 @@ static fake_dev_t *s_dev;
 static uint8_t s_next_addr = 1;
 static fake_xfer_t *s_pending;
 static fake_xfer_t *s_all_xfers;
-static uint64_t s_frame;
+static uint64_t s_frame;               // 1 ms frames since reset
+static bool s_high_speed;              // device attached at high speed: periodic slots are microframes
 static fake_usb_stats_t s_stats;
+
+/** Current periodic slot: the frame at full speed, its first microframe at high speed. */
+static uint64_t bus_slot_locked(void)
+{
+    return s_high_speed ? s_frame * 8 : s_frame;
+}
 
 static uint32_t s_feedback_q16 = 0x00300000;
 static usb_transfer_status_t s_fb_status;
@@ -393,14 +401,16 @@ static void complete_iso_locked(fake_xfer_t *fx)
             }
         }
     } else {
-        // Capture: 288 bytes (48 kHz 24-bit stereo) per packet, filled with a
+        // Capture: 48 kHz 24-bit stereo, 288 bytes per 1 ms (36 per
+        // microframe at high speed) times the endpoint interval, filled with a
         // running byte counter so tests can check order and continuity. As in
         // the HCD (_buffer_fill_isoc), each packet starts after the previous
         // packets' requested num_bytes, not their actual length.
+        int per_pkt = s_high_speed ? 36 * fx->interval : 288 * fx->interval;
         int offset = 0;
         for (int i = 0; i < x->num_isoc_packets; i++) {
             usb_isoc_packet_desc_t *p = &x->isoc_packet_desc[i];
-            int n = p->num_bytes < 288 ? p->num_bytes : 288;
+            int n = p->num_bytes < per_pkt ? p->num_bytes : per_pkt;
             for (int k = 0; k < n; k++) {
                 x->data_buffer[offset + k] = s_capture_next++;
             }
@@ -431,7 +441,8 @@ static void bus_task(void *arg)
         while (fx) {
             fake_xfer_t *next = fx->next;
             bool halted = s_dev && s_dev->halted[ep_index(fx->xfer.bEndpointAddress)];
-            if (!fx->hung && fx->xfer.bEndpointAddress != 0 && !halted && fx->due_frame <= s_frame) {
+            if (!fx->hung && fx->xfer.bEndpointAddress != 0 && !halted &&
+                fx->due_frame <= bus_slot_locked()) {
                 if (s_error_halt_ep && fx->xfer.bEndpointAddress == s_error_halt_ep) {
                     // hcd_dwc.c's ERROR branch: this URB fails, the pipe halts and
                     // the URBs queued behind it stay pending until a flush
@@ -483,6 +494,7 @@ void fake_usb_reset(void)
     s_stats.transfers_allocated = allocated;   // leaks carry over and stay visible
     s_stats.out_min_packet = UINT32_MAX;
     s_feedback_q16 = 0x00300000;
+    s_high_speed = false;
     s_fb_status_count = 0;
     s_out_fail_count = 0;
     s_release_busy = 0;
@@ -564,6 +576,15 @@ void fake_usb_detach(void)
 }
 
 void fake_usb_set_feedback_q16(uint32_t q16) { lock(); s_feedback_q16 = q16; unlock(); }
+
+void fake_usb_set_high_speed(bool high_speed)
+{
+    lock();
+    s_high_speed = high_speed;
+    // An XMOS device at high speed reports samples per microframe: 6.0 at 48 kHz
+    s_feedback_q16 = high_speed ? 0x00060000 : 0x00300000;
+    unlock();
+}
 
 void fake_usb_set_feedback_packet_status(usb_transfer_status_t status, int count)
 {
@@ -685,6 +706,36 @@ uint16_t fake_usb_feedback_mps_config(uint16_t fb_mps, uint8_t *out, uint16_t ou
             d[4] = fb_mps & 0xFF;
             d[5] = fb_mps >> 8;
         }
+    }
+    return len;
+}
+
+uint16_t fake_usb_hs_config(uint8_t data_b_interval, uint8_t fb_b_interval, uint8_t extra_transactions,
+                            uint8_t *out, uint16_t out_size)
+{
+    uint16_t len = sizeof(minidsp_2x4hd_config1_desc);
+    if (len > out_size || data_b_interval < 1 || data_b_interval > 16) return 0;
+    memcpy(out, minidsp_2x4hd_config1_desc, len);
+    uint32_t interval = 1u << (data_b_interval - 1);
+    for (uint16_t off = 0; off < len && out[off] >= 2; off += out[off]) {
+        uint8_t *d = out + off;
+        if (d[1] != USB_B_DESCRIPTOR_TYPE_ENDPOINT || (d[3] & 0x03) != 0x01) continue;
+        if ((d[3] & 0x30) == 0x10) {
+            d[6] = fb_b_interval;   // explicit feedback endpoint
+            continue;
+        }
+        // Data endpoint: the full-speed MPS holds 49 frames per 1 ms (294 or
+        // 196 bytes). Size it the same way per high-speed service interval,
+        // rounded up: 7 frames per microframe at bInterval 1
+        uint16_t fs_mps = (uint16_t)(d[4] | (d[5] << 8));
+        uint16_t frame_bytes = fs_mps / 49;
+        uint32_t frames = (49 * interval + 7) / 8;
+        uint32_t mps = frames * frame_bytes;
+        if (mps > 1024) mps = 1024;
+        mps |= (uint32_t)(extra_transactions & 0x03) << 11;
+        d[4] = mps & 0xFF;
+        d[5] = (mps >> 8) & 0xFF;
+        d[6] = data_b_interval;
     }
     return len;
 }
@@ -1141,7 +1192,7 @@ esp_err_t usb_host_device_info(usb_device_handle_t dev_hdl, usb_device_info_t *d
         return ESP_ERR_INVALID_ARG;
     }
     memset(dev_info, 0, sizeof(*dev_info));
-    dev_info->speed = USB_SPEED_FULL;
+    dev_info->speed = s_high_speed ? USB_SPEED_HIGH : USB_SPEED_FULL;
     dev_info->dev_addr = d->addr;
     dev_info->bMaxPacketSize0 = s_device_desc[7];
     dev_info->bConfigurationValue = 1;
@@ -1381,10 +1432,20 @@ static bool iso_transfer_valid_locked(const usb_transfer_t *x, const usb_ep_desc
 {
     int total = 0;
     bool is_in = ep->bEndpointAddress & 0x80;
+    // USB_EP_DESC_GET_MPS(): bits 11..12 (high-bandwidth transactions) masked off.
+    // The HCD programs no multi-count, so one transaction of at most this
+    // many bytes goes out per (micro)frame.
+    int mps = ep->wMaxPacketSize & 0x7FF;
     for (int i = 0; i < x->num_isoc_packets; i++) {
         total += x->isoc_packet_desc[i].num_bytes;
-        if (is_in && x->isoc_packet_desc[i].num_bytes % ep->wMaxPacketSize != 0) {
+        if (is_in && x->isoc_packet_desc[i].num_bytes % mps != 0) {
             ESP_LOGE(TAG, "INVALID: ISOC IN packet not a multiple of MPS (EP 0x%02X)", ep->bEndpointAddress);
+            s_stats.invalid_transfers++;
+            return false;
+        }
+        if (!is_in && x->isoc_packet_desc[i].num_bytes > mps) {
+            ESP_LOGE(TAG, "INVALID: ISOC OUT packet of %d bytes above the %d-byte transaction (EP 0x%02X)",
+                     x->isoc_packet_desc[i].num_bytes, mps, ep->bEndpointAddress);
             s_stats.invalid_transfers++;
             return false;
         }
@@ -1394,9 +1455,10 @@ static bool iso_transfer_valid_locked(const usb_transfer_t *x, const usb_ep_desc
         s_stats.invalid_transfers++;
         return false;
     }
-    // IDF 5.4 accepts up to 64 frames at enqueue but asserts above 61 when filling
+    // IDF 5.4 accepts up to 64 (micro)frames at enqueue but asserts above 61
+    // when filling; espressif/usb 1.6 refuses them at enqueue
     if (x->num_isoc_packets * (1 << (ep->bInterval - 1)) > 61) {
-        ESP_LOGE(TAG, "INVALID: ISOC transfer spans more than 61 frames (EP 0x%02X)", ep->bEndpointAddress);
+        ESP_LOGE(TAG, "INVALID: ISOC transfer spans more than 61 (micro)frames (EP 0x%02X)", ep->bEndpointAddress);
         s_stats.invalid_transfers++;
         return false;
     }
@@ -1433,8 +1495,10 @@ esp_err_t usb_host_transfer_submit(usb_transfer_t *transfer)
         fx->fb_mps = ep->wMaxPacketSize;
         fx->is_out_data = !(ep->bEndpointAddress & 0x80);
         fx->hung = false;
+        fx->interval = (uint16_t)interval;
         uint64_t *next = &d->ep_next_frame[ep_index(ep->bEndpointAddress)];
-        uint64_t start = *next > s_frame ? *next : s_frame;
+        uint64_t now = bus_slot_locked();
+        uint64_t start = *next > now ? *next : now;
         fx->due_frame = start + (uint64_t)transfer->num_isoc_packets * interval;
         *next = fx->due_frame;
         fx->in_flight = true;

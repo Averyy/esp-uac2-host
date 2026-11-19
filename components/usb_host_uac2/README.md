@@ -4,7 +4,7 @@
 
 This directory contains an implementation of a USB Audio Class 2.0 (UAC2) host driver implemented on top of the [USB Host Library](https://components.espressif.com/components/espressif/usb).
 
-The UAC2 driver streams playback and capture audio to and from UAC 2.0 devices such as USB DACs, audio interfaces and miniDSP processors, on the ESP32-S3's Full Speed USB OTG port. It handles device discovery, descriptor parsing, clock control, async feedback, alt-setting selection and feature-unit volume/mute.
+The UAC2 driver streams playback and capture audio to and from UAC 2.0 devices such as USB DACs, audio interfaces and miniDSP processors, on the ESP32-S3's Full Speed USB OTG port and the ESP32-P4's High Speed one. It handles device discovery, descriptor parsing, clock control, async feedback, alt-setting selection and feature-unit volume/mute.
 
 ## Usage
 
@@ -201,16 +201,18 @@ dependencies:
 ## Supported Devices
 
 - UAC 2.0 devices with a single clock domain, on ESP32-S3 at Full Speed. ESP-IDF 5.4 or newer (tested on 5.4.0, 6.0.3 and 6.1).
+- ESP32-P4 at High Speed (and Full Speed devices on its High Speed port), experimental: built and run with ESP-IDF 6.1 and tested against a simulated High Speed device, not yet with real audio hardware. Use an ESP-IDF release that supports your chip revision: 6.1 was used with a v3.2 chip, and 5.4.0 only knows revisions before v3. The driver runs on the High Speed controller the USB Host Library selects by default.
 - Tested with a miniDSP 2x4 HD (XMOS). Reports from other devices are welcome, working or not: [open an issue](https://github.com/Averyy/esp-uac2-host/issues) with the device's VID:PID, your ESP-IDF version and the driver's log.
 - UAC 1.0 devices: use Espressif's [`usb_host_uac`](https://components.espressif.com/components/espressif/usb_host_uac) alongside this driver. Its connect callback also reports UAC2 interfaces, so open only UAC1 devices from it.
 
 ## Known issues
 
-- Playback and capture at the same time needs `CONFIG_UAC2_ALLOW_DUPLEX` plus a custom FIFO split; without it the driver refuses a stream while one in the other direction runs (ESP-IDF's FIFO presets leave 128 bytes for incoming packets). The split lowers the largest playback packet from 600 to 360 bytes.
+- On the ESP32-S3, playback and capture at the same time needs `CONFIG_UAC2_ALLOW_DUPLEX` plus a custom FIFO split; without it the driver refuses a stream while one in the other direction runs (ESP-IDF's FIFO presets leave 128 bytes for incoming packets). The split lowers the largest playback packet from 600 to 360 bytes. The ESP32-P4's High Speed controller runs both with the presets.
 - A miniDSP 2x4 HD sometimes goes silent when the ESP32 is hardware-reset (reset pin, flashing) mid-stream with VBUS up: it keeps accepting USB audio but outputs nothing until it's power-cycled or rebooted with its own HID reboot command. The host can't detect this, and 0.1.3 does it too. In controlled tests, 2 of 8 such resets did it. Software restarts (`esp_restart()`), resets with no stream running and unplugging the cable didn't trigger it.
 - `uac2_host_device_set_sample_rate()` returns `ESP_ERR_INVALID_STATE` while any stream on the device is started or suspended (the clock is shared; `uac2_host_device_start()` applies the stream's rate).
 - 44.1 kHz on an asynchronous playback endpoint needs its feedback endpoint; implicit feedback isn't supported.
-- Full-speed audio data endpoints must use `bInterval = 1`, and only a device's first 8 streaming alt settings are used.
+- Full-speed audio data endpoints must use `bInterval = 1`; high-speed ones `bInterval` 1 to 6 (a packet every 125 us to 4 ms). Only a device's first 8 streaming alt settings are used.
+- High-bandwidth endpoints (more than one transaction per microframe, `wMaxPacketSize` bits 11-12) run with one transaction: the USB Host Library doesn't program the extra ones, so an alt setting that needs more than one packet's `wMaxPacketSize` per microframe is skipped. One transaction carries up to 1024 bytes per 125 us, enough for 192 kHz 8-channel 32-bit playback; with the PERIODIC_OUT bias the P4's FIFO takes isochronous IN packets up to 516 bytes.
 - With `create_background_task = false`, keep calling `uac2_host_handle_events()` while the driver is in use.
 
 ## Acknowledgements

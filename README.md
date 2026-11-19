@@ -5,7 +5,7 @@
 > [!NOTE]
 > Verified on an ESP32-S3 with a miniDSP 2x4 HD, the UAC2 device I have on hand. Other UAC2 devices should work too. If yours doesn't, or you'd like a feature or a change, please [open an issue](https://github.com/Averyy/esp-uac2-host/issues). Pull requests are welcome.
 
-USB Audio Class 2.0 host driver for ESP32-S3, packaged as an ESP-IDF component (C). It streams audio to and from UAC2 devices such as DACs, audio interfaces and miniDSP processors over the S3's USB OTG port.
+USB Audio Class 2.0 host driver for ESP32-S3, packaged as an ESP-IDF component (C). It streams audio to and from UAC2 devices such as DACs, audio interfaces and miniDSP processors over the S3's USB OTG port. ESP32-P4 support (High Speed) is in progress: it builds, runs and passes the simulated High Speed tests, but hasn't been verified with real audio hardware yet.
 
 I built it to play measurement sweeps through a miniDSP 2x4 HD from an ESP32 for automated subwoofer optimization, so that's the path with the most testing behind it.
 
@@ -144,6 +144,7 @@ usb_host_config_t host_config = {
 - ESP32-S3-DevKitC-1. Its OTG port isn't powered by default: bridge the `USB-OTG` solder pads on the back, or devices won't enumerate, even self-powered ones.
 - Full Speed USB (12 Mbps) is plenty: 48 kHz / 24-bit stereo uses about 25% of the bus.
 - Test device: miniDSP 2x4 HD (XMOS XU216, VID 0x2752 PID 0x0011). The simulator runs on a second ESP32-S3.
+- ESP32-P4: Waveshare ESP32-P4-ETH (chip v3.2). Its USB 2.0 High Speed host port is the 4-pin MX1.25 header labelled USB (5 V, D-, D+, GND, powered from the board's supply); the Type-C connector is power and the CH343 serial port only.
 
 ## Repository layout
 
@@ -174,7 +175,7 @@ The harness in `main/` runs on boot against any connected UAC2 device:
 11. Ring buffer starvation and recovery
 12. Long-running stability (`CONFIG_UAC2_TEST12_DURATION_SEC`, default 1 hour; `sdkconfig.smoke.defaults` sets 20 s)
 
-Then come live checks: suspend/resume, the duplex guard (or, in `sdkconfig.duplex.defaults` builds, a playback + capture streaming check), a sample-rate guard (another handle can't change the shared clock under a stream) and a driver reinstall with the device attached. Tones fade in and out and drain before each stop, so they don't click. For listening through a subwoofer, set `CONFIG_UAC2_TEST_TONES_SUBWOOFER=y` to move every tone to 30-110 Hz. `CONFIG_UAC2_DUPLEX_TEST_SEC` sets the duplex check's length (default 30 s), and `CONFIG_UAC2_TEST_RESTART_SEC` (default 0, off) calls `esp_restart()` that many seconds into Test 12, once per power-on.
+Then come live checks: suspend/resume, the duplex guard (or, in `sdkconfig.duplex.defaults` builds and on the ESP32-P4, a playback + capture streaming check), a sample-rate guard (another handle can't change the shared clock under a stream) and a driver reinstall with the device attached. Tones fade in and out and drain before each stop, so they don't click. For listening through a subwoofer, set `CONFIG_UAC2_TEST_TONES_SUBWOOFER=y` to move every tone to 30-110 Hz. `CONFIG_UAC2_DUPLEX_TEST_SEC` sets the duplex check's length (default 30 s), and `CONFIG_UAC2_TEST_RESTART_SEC` (default 0, off) calls `esp_restart()` that many seconds into Test 12, once per power-on.
 
 Harness build variants: add `sdkconfig.smoke.defaults` (short run), `sdkconfig.duplex.defaults` (playback + capture, ESP-IDF 5.5+/6.x) or `sdkconfig.heaptrace.defaults` (per-cycle leak trace) after `sdkconfig.defaults`. Give each variant its own `sdkconfig` as well as its own build directory, or an existing root `sdkconfig` overrides the defaults:
 
@@ -183,10 +184,17 @@ idf.py -B build-smoke -DSDKCONFIG=build-smoke/sdkconfig \
   -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.smoke.defaults" build flash
 ```
 
+For the ESP32-P4, add `-DIDF_TARGET=esp32p4` (ESP-IDF 6.1; 5.4.0 doesn't support v3 chips):
+
+```sh
+idf.py -B build-p4 -DIDF_TARGET=esp32p4 -DSDKCONFIG=build-p4/sdkconfig \
+  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.smoke.defaults" build flash
+```
+
 You don't need audio hardware for the other tests, and CI runs them on every pull request:
 
 - `IDF_PATH=~/esp/esp-idf test/host/run.sh`: the descriptor parser against the captured miniDSP descriptor and malformed variants, and hour-long simulated playback streams that must send exactly the samples the rate asks for.
-- `test/host/driver/run.sh` (with ESP-IDF activated): the real driver on the ESP-IDF Linux target against a fake USB Host Library that simulates unplugs, control timeouts, endpoint failures and other descriptors. Its 53 tests check what goes over the bus (lost or repeated audio bytes, inserted silence) and every USB Host rule the real library enforces.
+- `test/host/driver/run.sh` (with ESP-IDF activated): the real driver on the ESP-IDF Linux target against a fake USB Host Library that simulates unplugs, control timeouts, endpoint failures and other descriptors. Its 64 tests (11 with the device at High Speed) check what goes over the bus (lost or repeated audio bytes, inserted silence) and every USB Host rule the real library enforces.
 - `test/host/fuzz.sh`: a libFuzzer target over the parser (needs clang with libFuzzer).
 
 ## Known limitations

@@ -31,9 +31,9 @@ config UAC2_DUPLEX_TEST_SEC
     int "Duplex streaming check duration (seconds)"
     range 5 3600
     default 30
-    depends on UAC2_ALLOW_DUPLEX
+    depends on UAC2_ALLOW_DUPLEX || !IDF_TARGET_ESP32S3
     help
         How long the duplex live check plays and captures at the same time
-        (builds with CONFIG_UAC2_ALLOW_DUPLEX only).
+        (ESP32-S3 builds with CONFIG_UAC2_ALLOW_DUPLEX, and ESP32-P4 builds).
 
 endmenu

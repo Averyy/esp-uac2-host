@@ -37,6 +37,21 @@ jobs:
             path: .
             idf: v6.0.3
             command: idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.duplex.defaults" build
+          # ESP32-P4 (High Speed controller). Its v3.x chips need a newer
+          # ESP-IDF than 5.4.0
+          - name: root-project-esp32p4
+            path: .
+            idf: v6.1
+            target: esp32p4
+          - name: root-project-esp32p4-duplex
+            path: .
+            idf: v6.1
+            target: esp32p4
+            command: idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.duplex.defaults" build
+          - name: basic-playback-example-esp32p4
+            path: components/usb_host_uac2/examples/basic_playback
+            idf: v6.1
+            target: esp32p4
           - name: basic-playback-example
             path: components/usb_host_uac2/examples/basic_playback
             idf: v5.4
@@ -75,7 +90,7 @@ jobs:
         uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: ${{ matrix.idf }}
-          target: esp32s3
+          target: ${{ matrix.target || 'esp32s3' }}
           path: ${{ matrix.path }}
           command: ${{ matrix.command || 'idf.py build' }}
 

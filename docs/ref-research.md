@@ -85,7 +85,7 @@ ESP32-S3 is the practical target (WiFi + adequate FS bandwidth). P4 is overkill 
 
 **Known issues:**
 - `HCCHAR.ChDis` does not work for isochronous channels during sudden disconnect. Full controller soft reset required.
-- ESP32-P4 pre-v3 silicon has DMA corruption when USB isoc + Ethernet run simultaneously ([esp-idf#18235](https://github.com/espressif/esp-idf/issues/18235)). **Does not affect ESP32-S3.**
+- ESP32-P4 USB isoc + Ethernet corruption ([esp-idf#18235](https://github.com/espressif/esp-idf/issues/18235), first blamed on pre-v3 silicon bus arbitration): Espressif traced it to cache operations failing under heavy memory load on all P4 revisions, fixed in esp-idf fff1564 (master, May 2026); the reporter ran 5 x 8 h without a crash and the issue closed 2026-06-09. The reporter's UAC2 host used the P4's FS OTG port.
 - 8 host channels total on S2/S3; each active endpoint consumes a channel.
 
 ## Memory Estimate

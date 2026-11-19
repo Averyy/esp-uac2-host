@@ -5,7 +5,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here"
-# The driver's manifest only lists esp32s3; components come from the project
+# The driver's manifest lists esp32s3 and esp32p4; components come from the project
 # and EXTRA_COMPONENT_DIRS, so the component manager is not needed here.
 export IDF_COMPONENT_MANAGER=0
 
