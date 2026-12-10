@@ -86,11 +86,19 @@ void fake_usb_set_feedback_q16(uint32_t q16);
 /**
  * Attach the next device at high speed (call after fake_usb_reset(), before
  * fake_usb_attach()): usb_host_device_info() reports USB_SPEED_HIGH, periodic
- * endpoints count 125 us microframes, capture sends 36 bytes per microframe,
+ * endpoints count 125 us microframes, capture sends an eighth of the per-ms
+ * capture bytes per microframe (36 by default),
  * and the feedback endpoint reports samples per microframe (6.0 at 48 kHz;
  * fake_usb_set_feedback_q16() sets that raw value).
  */
 void fake_usb_set_high_speed(bool high_speed);
+
+/**
+ * Capture bytes the device sends per 1 ms (default 288: 48 kHz, 24-bit
+ * stereo in 3-byte slots), split evenly over the microframes at high speed
+ * (use a multiple of 8 there: each packet's share is rounded down).
+ */
+void fake_usb_set_capture_bytes_per_ms(uint16_t bytes);
 
 /** The next feedback packets complete with this packet status (e.g. SKIPPED). */
 void fake_usb_set_feedback_packet_status(usb_transfer_status_t status, int count);
@@ -185,6 +193,16 @@ uint16_t fake_usb_minidsp_config(uint8_t *out, uint16_t out_size);
  */
 uint16_t fake_usb_hs_config(uint8_t data_b_interval, uint8_t fb_b_interval, uint8_t extra_transactions,
                             uint8_t *out, uint16_t out_size);
+
+/**
+ * A Focusrite Scarlett Solo 3rd Gen (1235:8211) as captured at high speed in
+ * MSD mode (FreeBSD bug 257082): IAD over IF0-2, clock selector 40 in front of
+ * internal clock 41, playback IF1 OUT 0x01 and capture IF2 IN 0x81, both
+ * synchronous with no feedback endpoint, wMaxPacketSize 200, bInterval 1,
+ * 24-bit in 4-byte subslots; then a vendor interface and mass storage.
+ * Returns the length written (294), 0 if it does not fit.
+ */
+uint16_t fake_usb_solo_gen3_config(uint8_t *out, uint16_t out_size);
 
 /**
  * The captured miniDSP configuration followed by a USB-MIDI function whose

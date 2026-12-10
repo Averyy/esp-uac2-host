@@ -18,7 +18,7 @@ It demonstrates:
 
 - An ESP32-S3 board with USB OTG host support. On the ESP32-S3-DevKitC-1, bridge the `USB-OTG` solder pads on the back so the OTG port supplies 5 V; without it nothing enumerates, even self-powered devices.
 - Or an ESP32-P4 board whose USB 2.0 High Speed OTG port supplies 5 V in host mode (experimental: the driver's High Speed support is not yet verified on hardware). On the Waveshare ESP32-P4-ETH that port is the 4-pin MX1.25 header labelled USB (5 V, D-, D+, GND), not the Type-C connector.
-- A UAC 2.0 playback device with a 48 kHz / 24-bit stereo format carried in 3-byte samples (USB DAC, audio interface, miniDSP processor)
+- A UAC 2.0 playback device with a 48 kHz / 24-bit stereo format (USB DAC, audio interface, miniDSP processor). The example writes the layout the stream reports, packed 3-byte samples or 4-byte slots
 - A USB cable or adapter for the device
 
 ### Configure the project
@@ -53,7 +53,7 @@ I (318) uac2_basic_playback: Installing USB Host Library
 I (348) uac2_basic_playback: UAC2 basic playback example ready, waiting for device
 I (938) uac2_basic_playback: TX interface connected: addr=1 iface=1
 I (948) uac2_basic_playback: Opening playback interface addr=1 iface=1
-I (1168) uac2_basic_playback: Playback started: 48000 Hz, 24-bit, 2 channels
+I (1168) uac2_basic_playback: Playback started: 48000 Hz, 24-bit in 3-byte slots, 2 channels
 ...
 I (15302) uac2_basic_playback: Stopping playback
 I (15312) uac2_basic_playback: All USB devices freed
@@ -61,7 +61,6 @@ I (15312) uac2_basic_playback: All USB devices freed
 
 ## Troubleshooting
 
-- **`device_start failed: ESP_ERR_NOT_FOUND`**: the device has no 48 kHz / 24-bit stereo playback format. Change `PLAYBACK_BIT_RESOLUTION` (and the sine writer) or `PLAYBACK_SAMPLE_RATE` in `main/main.c` to a format the device lists; `uac2_host_device_print_info()` shows them.
+- **`device_start failed: ESP_ERR_NOT_FOUND`**: the device has no 48 kHz / 24-bit stereo playback format. Change `PLAYBACK_BIT_RESOLUTION` (16, 24 or 32) or `PLAYBACK_SAMPLE_RATE` in `main/main.c` to a format the device lists; `uac2_host_device_print_info()` shows them.
 - **`device_start failed: ESP_ERR_NOT_SUPPORTED`**: the device doesn't advertise 48 kHz, or its endpoints don't fit the ESP32-S3 host.
-- **`Unsupported sample layout: 24-bit samples in 4-byte slots`**: the device carries 24-bit audio in 4-byte slots, and this example only writes packed 3-byte samples. `uac2_host_device_get_stream_info()` reports the layout to write.
 - **No `TX interface connected` line**: check VBUS (above), and that the device is UAC 2.0. UAC 1.0 devices need Espressif's `usb_host_uac` driver.

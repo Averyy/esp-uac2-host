@@ -9,12 +9,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **ESP32-P4 and High Speed (experimental).** `esp32p4` is a supported target. High Speed devices get one packet per 2^(bInterval-1) microframes of 125 us (data endpoints with bInterval 1 to 6), packet sizes per service interval, and feedback reported per microframe scaled to the data packet. URBs cover the same time as at Full Speed (`CONFIG_UAC2_NUM_PACKETS_PER_URB` ms: 24 packets per URB at bInterval 1). Full Speed devices on the P4's High Speed port run as on the S3. Built and run on an ESP32-P4 (ESP-IDF 6.1) and tested against a simulated High Speed device; not yet verified with real audio hardware.
+- A one-time warning when packets are skipped at High Speed, naming the likely cause (the USB Host interrupt handler running from flash, esp-usb#654) and its fixes.
 
 ### Changed
 
+- On ESP-IDF 6.x the driver needs `espressif/usb` 1.6.1 or newer: 1.6.1 stops an HCD assert when a channel error arrives while an unplugged device's pipes are flushed, seen on the ESP32-P4 with a UAC device (esp-usb#635).
 - `uac2_host_device_get_feedback()` reports samples per 1 ms at either speed (a High Speed device's per-microframe value times 8). Full Speed values are unchanged.
 - `uac2_host_stream_info_t.ep_max_packet_size` is the data endpoint's packet size in bytes (`wMaxPacketSize` bits 0-10). High-bandwidth endpoints run with one transaction per microframe, as the USB Host Library programs no extra ones.
 - The playback/capture guard (`CONFIG_UAC2_ALLOW_DUPLEX`) applies to the ESP32-S3 only; the P4's High Speed controller has FIFO room for both directions.
+- The `basic_playback` example writes the sample layout the stream reports, so devices that carry 24-bit audio in 4-byte slots (Focusrite Scarlett 3rd Gen, many XMOS devices) play. It used to stop with "Unsupported sample layout".
 
 ## [0.2.0] - 2026-10-30
 

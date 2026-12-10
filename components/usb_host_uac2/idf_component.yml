@@ -20,8 +20,11 @@ dependencies:
   # On 5.x the built-in 'usb' component is used. 1.6.0 is the first release
   # that retires a control transfer before notifying the client, so closing a
   # device right after a control request cannot trip usbh_dev_close()'s assert.
+  # 1.6.1 stops the HCD from asserting on a channel error that arrives while
+  # an unplugged device's pipes are being flushed (seen on the ESP32-P4 with a
+  # UAC device, esp-usb#635).
   espressif/usb:
-    version: "^1.6.0"
+    version: "^1.6.1"
     rules:
       - if: "idf_version >=6.0"
 targets:

@@ -1,0 +1,15 @@
+# esp-usb#654: on a High Speed port the HCD interrupt handler has one 125 us
+# microframe to re-arm a periodic channel for the next transfer. Run from
+# flash it sometimes misses, and that transfer's first isochronous packet
+# comes back SKIPPED (a tick in the audio). espressif/usb after 1.6.1 has
+# CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM for this; until then the harness maps
+# the HCD and the USB-DWC HAL to IRAM whole (ESP-IDF 6.x archive names).
+[mapping:uac2_test_usb_hcd_iram]
+archive: libespressif__usb.a
+entries:
+    hcd_dwc (noflash)
+
+[mapping:uac2_test_usb_hal_iram]
+archive: libesp_hal_usb.a
+entries:
+    usb_dwc_hal (noflash)

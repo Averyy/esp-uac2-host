@@ -2098,6 +2098,96 @@ static void test_hs_suspend_resume_and_unplug(void)
 }
 
 
+/**
+ * Focusrite Scarlett Solo 3rd Gen (GitHub issue #2) at high speed: synchronous
+ * endpoints without feedback, 4-byte subslots, wMaxPacketSize 200, a clock
+ * selector in front of the clock, rates up to 192 kHz.
+ */
+static uint8_t attach_solo_and_install(void)
+{
+    uint16_t len = fake_usb_solo_gen3_config(s_cfg_buf, sizeof(s_cfg_buf));
+    TEST_ASSERT_NOT_EQUAL(0, len);
+    static const uint32_t rates[] = {44100, 48000, 88200, 96000, 176400, 192000};
+    fake_usb_set_clock_rates(rates, 6);
+    fake_usb_set_high_speed(true);
+    return attach_config_and_install(s_cfg_buf, len);
+}
+
+static void test_hs_solo_playback_without_feedback(void)
+{
+    uint8_t addr = attach_solo_and_install();
+    // Frames per microframe, packet sizes in 8-byte frames (2 ch x 4-byte slots)
+    static const struct {
+        uint32_t rate;
+        double frames;
+        uint32_t min, max;
+    } cases[] = {
+        {48000, 6.0, 48, 48},
+        {44100, 5.5125, 40, 48},    // 441 frames per 80 microframes, no feedback to follow
+        {192000, 24.0, 192, 192},   // 192 of the endpoint's 200 bytes
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uac2_host_stream_config_t cfg = {.channels = 2, .bit_resolution = 24,
+                                               .sample_freq = cases[i].rate};
+        fake_usb_stats_t st = hs_play(addr, &cfg, 1000, NULL, NULL);
+        double avg = (double)st.out_bytes / 8.0 / (double)st.out_packets;
+        printf("    %u Hz: %llu packets of %u..%u bytes, %.5f frames/packet\n",
+               (unsigned)cases[i].rate, (unsigned long long)st.out_packets,
+               (unsigned)st.out_min_packet, (unsigned)st.out_max_packet, avg);
+        TEST_ASSERT_EQUAL(cases[i].rate, st.last_set_rate);
+        TEST_ASSERT_UINT64_WITHIN(1200, 8000, st.out_packets);
+        TEST_ASSERT_GREATER_THAN(st.out_bytes / 2, st.out_nonzero_bytes);   // the writer's data
+        TEST_ASSERT_TRUE(avg > cases[i].frames - 0.0005 && avg < cases[i].frames + 0.0005);
+        TEST_ASSERT_EQUAL(cases[i].min, st.out_min_packet);
+        TEST_ASSERT_EQUAL(cases[i].max, st.out_max_packet);
+    }
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_hs_solo_playback_and_capture_together(void)
+{
+    uint8_t addr = attach_solo_and_install();
+    fake_usb_set_capture_bytes_per_ms(384);   // 48 kHz, 2 ch x 4-byte slots
+    uac2_host_device_handle_t tx = open_iface(addr, TX_IFACE);
+    uac2_host_device_handle_t rx = open_iface(addr, RX_IFACE);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(tx, &k_tx_48k));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(rx, &k_rx_48k));
+    uac2_host_stream_info_t info;
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_get_stream_info(rx, &info));
+    TEST_ASSERT_EQUAL(0x81, info.ep_addr);
+    TEST_ASSERT_EQUAL(0, info.fb_ep_addr);
+    TEST_ASSERT_EQUAL(4, info.sub_slot_size);
+    writer_t *w = &s_writer;
+    writer_start(w, tx);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    fake_usb_clear_out_stats();
+    int breaks = -1;
+    uint64_t captured = drain_capture(rx, 1000, &breaks);
+    fake_usb_stats_t st = fake_usb_stats();
+    printf("    1 s: %llu bytes captured (%d breaks), %llu playback packets\n",
+           (unsigned long long)captured, breaks, (unsigned long long)st.out_packets);
+    TEST_ASSERT_UINT64_WITHIN(384 * 150, 384 * 1000, captured);
+    TEST_ASSERT_EQUAL(0, breaks);
+    TEST_ASSERT_UINT64_WITHIN(1200, 8000, st.out_packets);
+    TEST_ASSERT_EQUAL(48, st.out_min_packet);
+    TEST_ASSERT_EQUAL(48, st.out_max_packet);
+    TEST_ASSERT_GREATER_THAN(st.out_bytes / 2, st.out_nonzero_bytes);
+    TEST_ASSERT_EQUAL(0, st.out_pattern_breaks);
+    TEST_ASSERT_EQUAL(0, st.out_silence_after_data);
+    // A dropped run of 256 bytes would keep the byte counter continuous
+    uac2_host_buffer_status_t rx_bs;
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_get_buffer_status(rx, &rx_bs));
+    TEST_ASSERT_EQUAL(0, rx_bs.dropped_bytes);
+    writer_join(w);
+    TEST_ASSERT_EQUAL(ESP_OK, w->end_err);
+    TEST_ASSERT_EQUAL(0, dev_events(UAC2_HOST_DEVICE_EVENT_STREAM_ERROR));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(rx));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(tx));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(rx));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(tx));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
 static void run_all_tests(void *arg)
 {
     (void)arg;
@@ -2166,6 +2256,8 @@ static void run_all_tests(void *arg)
     RUN_TEST(test_hs_feedback_clamped_to_one_transaction);
     RUN_TEST(test_hs_playback_and_capture_together);
     RUN_TEST(test_hs_suspend_resume_and_unplug);
+    RUN_TEST(test_hs_solo_playback_without_feedback);
+    RUN_TEST(test_hs_solo_playback_and_capture_together);
     int failures = UNITY_END();
     exit(failures ? 1 : 0);
 }

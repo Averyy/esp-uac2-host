@@ -17,6 +17,7 @@ dependencies.lock
 # Claude Code (local settings, not project config)
 .claude/
 .codex-dobby/
+.dobby/
 
 # macOS
 .DS_Store

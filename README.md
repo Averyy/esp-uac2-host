@@ -184,7 +184,7 @@ idf.py -B build-smoke -DSDKCONFIG=build-smoke/sdkconfig \
   -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.smoke.defaults" build flash
 ```
 
-For the ESP32-P4, add `-DIDF_TARGET=esp32p4` (ESP-IDF 6.1; 5.4.0 doesn't support v3 chips):
+For the ESP32-P4, add `-DIDF_TARGET=esp32p4` (ESP-IDF 6.1; 5.4.0 doesn't support v3 chips). The P4 build also moves the USB Host interrupt path to IRAM (`main/hcd_iram.lf`), or High Speed transfers can lose their first packet ([esp-usb#654](https://github.com/espressif/esp-usb/issues/654)):
 
 ```sh
 idf.py -B build-p4 -DIDF_TARGET=esp32p4 -DSDKCONFIG=build-p4/sdkconfig \
@@ -194,7 +194,7 @@ idf.py -B build-p4 -DIDF_TARGET=esp32p4 -DSDKCONFIG=build-p4/sdkconfig \
 You don't need audio hardware for the other tests, and CI runs them on every pull request:
 
 - `IDF_PATH=~/esp/esp-idf test/host/run.sh`: the descriptor parser against the captured miniDSP descriptor and malformed variants, and hour-long simulated playback streams that must send exactly the samples the rate asks for.
-- `test/host/driver/run.sh` (with ESP-IDF activated): the real driver on the ESP-IDF Linux target against a fake USB Host Library that simulates unplugs, control timeouts, endpoint failures and other descriptors. Its 64 tests (11 with the device at High Speed) check what goes over the bus (lost or repeated audio bytes, inserted silence) and every USB Host rule the real library enforces.
+- `test/host/driver/run.sh` (with ESP-IDF activated): the real driver on the ESP-IDF Linux target against a fake USB Host Library that simulates unplugs, control timeouts, endpoint failures and other descriptors. Its 66 tests (13 with the device at High Speed, two of them with a Focusrite Scarlett Solo 3rd Gen's descriptors) check what goes over the bus (lost or repeated audio bytes, inserted silence) and every USB Host rule the real library enforces.
 - `test/host/fuzz.sh`: a libFuzzer target over the parser (needs clang with libFuzzer).
 
 ## Known limitations

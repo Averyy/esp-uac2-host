@@ -201,7 +201,7 @@ dependencies:
 ## Supported Devices
 
 - UAC 2.0 devices with a single clock domain, on ESP32-S3 at Full Speed. ESP-IDF 5.4 or newer (tested on 5.4.0, 6.0.3 and 6.1).
-- ESP32-P4 at High Speed (and Full Speed devices on its High Speed port), experimental: built and run with ESP-IDF 6.1 and tested against a simulated High Speed device, not yet with real audio hardware. Use an ESP-IDF release that supports your chip revision: 6.1 was used with a v3.2 chip, and 5.4.0 only knows revisions before v3. The driver runs on the High Speed controller the USB Host Library selects by default.
+- ESP32-P4 at High Speed (and Full Speed devices on its High Speed port), experimental: built and run with ESP-IDF 6.1 and tested against simulated High Speed devices (the miniDSP's descriptors resized for High Speed, and a Focusrite Scarlett Solo 3rd Gen's: synchronous endpoints without feedback, 44.1 to 192 kHz), not yet with real audio hardware. Use an ESP-IDF release that supports your chip revision: 6.1 was used with a v3.2 chip, and 5.4.0 only knows revisions before v3. The driver runs on the High Speed controller the USB Host Library selects by default.
 - Tested with a miniDSP 2x4 HD (XMOS). Reports from other devices are welcome, working or not: [open an issue](https://github.com/Averyy/esp-uac2-host/issues) with the device's VID:PID, your ESP-IDF version and the driver's log.
 - UAC 1.0 devices: use Espressif's [`usb_host_uac`](https://components.espressif.com/components/espressif/usb_host_uac) alongside this driver. Its connect callback also reports UAC2 interfaces, so open only UAC1 devices from it.
 
@@ -214,6 +214,19 @@ dependencies:
 - Full-speed audio data endpoints must use `bInterval = 1`; high-speed ones `bInterval` 1 to 6 (a packet every 125 us to 4 ms). Only a device's first 8 streaming alt settings are used.
 - High-bandwidth endpoints (more than one transaction per microframe, `wMaxPacketSize` bits 11-12) run with one transaction: the USB Host Library doesn't program the extra ones, so an alt setting that needs more than one packet's `wMaxPacketSize` per microframe is skipped. One transaction carries up to 1024 bytes per 125 us, enough for 192 kHz 8-channel 32-bit playback; with the PERIODIC_OUT bias the P4's FIFO takes isochronous IN packets up to 516 bytes.
 - With `create_background_task = false`, keep calling `uac2_host_handle_events()` while the driver is in use.
+- High Speed (ESP32-P4): `espressif/usb` 1.6.1 runs the USB Host interrupt handler from flash. It has one 125 us microframe to re-arm a periodic channel for the next transfer, sometimes misses, and that transfer's first isochronous packet is lost ([esp-usb#654](https://github.com/espressif/esp-usb/issues/654)). You hear a tick, and the driver warns about skipped packets. Releases after 1.6.1 add `CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM`; until then, add a linker fragment to your main component (`LDFRAGMENTS` in `idf_component_register()`) that moves the host controller driver and its HAL to IRAM, as the repository's test harness does in `main/hcd_iram.lf`:
+
+  ```
+  [mapping:usb_hcd_iram]
+  archive: libespressif__usb.a
+  entries:
+      hcd_dwc (noflash)
+
+  [mapping:usb_hal_iram]
+  archive: libesp_hal_usb.a
+  entries:
+      usb_dwc_hal (noflash)
+  ```
 
 ## Acknowledgements
 

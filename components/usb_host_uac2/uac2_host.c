@@ -924,6 +924,13 @@ static int stream_tally_isoc_packets(uac2_iface_t *iface, const usb_transfer_t *
     return errors;
 }
 
+#if !CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM
+// One hint per boot: skipped packets on a High Speed port often mean the HCD
+// interrupt handler ran from flash and re-armed the channel too late. A linker
+// fragment that moves it to IRAM leaves the option unset, so this can't tell
+static atomic_bool s_hs_skip_hint_given;
+#endif
+
 /** Log aggregated packet problems at most once per UAC2_CB_LOG_INTERVAL_US. */
 static void stream_log_issues_throttled(uac2_iface_t *iface)
 {
@@ -936,6 +943,15 @@ static void stream_log_issues_throttled(uac2_iface_t *iface)
         return;
     }
     iface->last_issue_log_us = now;
+#if !CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM
+    if (iface->log_skipped_pkts && iface->parent->high_speed &&
+        !atomic_exchange(&s_hs_skip_hint_given, true)) {
+        ESP_LOGW(TAG, "Skipped packets at High Speed. A common cause is the USB Host interrupt "
+                 "handler running from flash and missing a microframe (esp-usb#654): enable "
+                 "CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM (espressif/usb after 1.6.1) or map hcd_dwc "
+                 "and usb_dwc_hal to IRAM, see the README");
+    }
+#endif
     ESP_LOGW(TAG, "%s iface %d: %" PRIu32 " packets skipped, %" PRIu32 " packet errors, "
              "%" PRIu32 " bytes dropped (ringbuf full), %" PRIu32 " failed URBs (last status %d, "
              "consecutive %d)",

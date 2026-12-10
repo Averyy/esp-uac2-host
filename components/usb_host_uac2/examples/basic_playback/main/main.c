@@ -44,21 +44,28 @@ typedef struct {
 
 static app_state_t s_app;
 
-static void fill_sine_24_stereo(uint8_t *dst, size_t frames, float *phase)
+/**
+ * Write a stereo sine in the stream's layout: each sample is bit_resolution
+ * bits, MSB-justified in a little-endian slot of slot_bytes (a device can
+ * carry 24-bit audio packed in 3 bytes or in 4-byte slots, which Linux calls
+ * S32_LE with 24 valid bits).
+ */
+static void fill_sine_stereo(uint8_t *dst, size_t frames, uint8_t bit_resolution,
+                             uint8_t slot_bytes, float *phase)
 {
     const float phase_inc = 2.0f * (float)M_PI * PLAYBACK_FREQ_HZ / (float)PLAYBACK_SAMPLE_RATE;
+    const float full_scale = (float)((1u << (bit_resolution - 1)) - 1);
+    const int shift = slot_bytes * 8 - bit_resolution;
 
     for (size_t i = 0; i < frames; i++) {
         float sample_f = sinf(*phase) * PLAYBACK_AMPLITUDE;
-        int32_t sample = (int32_t)(sample_f * 8388607.0f);
+        uint32_t slot = (uint32_t)(int32_t)(sample_f * full_scale) << shift;
 
-        dst[0] = (uint8_t)(sample & 0xFF);
-        dst[1] = (uint8_t)((sample >> 8) & 0xFF);
-        dst[2] = (uint8_t)((sample >> 16) & 0xFF);
-        dst[3] = dst[0];
-        dst[4] = dst[1];
-        dst[5] = dst[2];
-        dst += 6;
+        for (int ch = 0; ch < PLAYBACK_CHANNELS; ch++) {
+            for (int b = 0; b < slot_bytes; b++) {
+                *dst++ = (uint8_t)(slot >> (8 * b));
+            }
+        }
 
         *phase += phase_inc;
         if (*phase >= 2.0f * (float)M_PI) {
@@ -83,7 +90,7 @@ static void device_event_cb(uac2_host_device_handle_t dev,
 static void play_device(app_state_t *app, const connect_event_t *conn)
 {
     uac2_host_device_handle_t dev = NULL;
-    uint8_t pcm[CHUNK_FRAMES * PLAYBACK_CHANNELS * (PLAYBACK_BIT_RESOLUTION / 8)];
+    uint8_t pcm[CHUNK_FRAMES * PLAYBACK_CHANNELS * 4];   // room for 4-byte slots
     float phase = 0.0f;
 
     uac2_host_device_config_t dev_cfg = {
@@ -117,21 +124,25 @@ static void play_device(app_state_t *app, const connect_event_t *conn)
         // playback format; ESP_ERR_NOT_SUPPORTED: it doesn't advertise 48 kHz
         ESP_LOGE(TAG, "device_start failed: %s", esp_err_to_name(err));
     } else {
-        // fill_sine_24_stereo() writes packed 3-byte samples; some devices carry
-        // 24-bit audio in 4-byte slots, which this example doesn't handle
+        // The alt the driver picked sets the sample layout: 24-bit audio comes
+        // packed in 3 bytes or in 4-byte slots (Focusrite, many XMOS devices)
         uac2_host_stream_info_t info = {0};
         err = uac2_host_device_get_stream_info(dev, &info);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "get_stream_info failed: %s", esp_err_to_name(err));
-        } else if (info.sub_slot_size != PLAYBACK_BIT_RESOLUTION / 8) {
-            ESP_LOGE(TAG, "Unsupported sample layout: %d-bit samples in %d-byte slots "
-                     "(this example writes packed samples)", info.bit_resolution, info.sub_slot_size);
+        } else if (info.sub_slot_size < 2 || info.sub_slot_size > 4 || info.bit_resolution < 16 ||
+                   info.bit_resolution > info.sub_slot_size * 8) {
+            // fill_sine_stereo() writes signed PCM of 16 bits or more (8-bit PCM is unsigned)
+            ESP_LOGE(TAG, "Unsupported sample layout: %d-bit samples in %d-byte slots",
+                     info.bit_resolution, info.sub_slot_size);
         } else {
-            ESP_LOGI(TAG, "Playback started: %d Hz, %d-bit, %d channels",
-                     PLAYBACK_SAMPLE_RATE, PLAYBACK_BIT_RESOLUTION, PLAYBACK_CHANNELS);
+            size_t chunk_bytes = (size_t)CHUNK_FRAMES * PLAYBACK_CHANNELS * info.sub_slot_size;
+            ESP_LOGI(TAG, "Playback started: %d Hz, %d-bit in %d-byte slots, %d channels",
+                     PLAYBACK_SAMPLE_RATE, info.bit_resolution, info.sub_slot_size,
+                     PLAYBACK_CHANNELS);
             while (!atomic_load(&app->disconnect_seen)) {
-                fill_sine_24_stereo(pcm, CHUNK_FRAMES, &phase);
-                err = uac2_host_device_write(dev, pcm, sizeof(pcm), 1000);
+                fill_sine_stereo(pcm, CHUNK_FRAMES, info.bit_resolution, info.sub_slot_size, &phase);
+                err = uac2_host_device_write(dev, pcm, chunk_bytes, 1000);
                 if (err == ESP_OK) {
                     continue;
                 }
