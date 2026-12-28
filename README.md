@@ -11,20 +11,19 @@ I built it to play measurement sweeps through a miniDSP 2x4 HD from an ESP32 for
 
 ## Status
 
-**v0.2.0** is verified on a miniDSP 2x4 HD under ESP-IDF 5.4.0, 6.0.3 and 6.1: the full test harness passes with every tone audible on a measurement microphone, as do hot-unplug, playback with capture, and a downstream app's measurement sweeps and 10-minute soak. An ESP32 hardware reset mid-stream sometimes leaves the miniDSP silent until it reboots (see [Known limitations](#known-limitations)).
+**v0.3.0** is verified on a miniDSP 2x4 HD under ESP-IDF 5.4.0 and 6.0.3 (with `espressif/usb` 1.7.0): the full test harness passes with every tone heard by a measurement microphone, as do hot-unplug, playback with capture, and a downstream app's measurement sweeps. An ESP32 hardware reset mid-stream sometimes leaves the miniDSP silent until it reboots (see [Known limitations](#known-limitations)).
 
-New in v0.2.0:
+New in v0.3.0:
 
-- stop() and suspend() can no longer hang on an ESP-IDF USB Host bug, and audio already submitted to USB (about 9 ms) finishes before the device is told to stop
-- Control requests recover after a STALL; clock-setup timeouts are reported as such
-- Feedback endpoints of any size, including the spec's 3-byte format
-- Devices with a MIDI function next to the audio one (MOTU, Focusrite) get their requests on the right interface
-- Read-only volume and mute controls are reported and refused
-- Underrun and dropped-byte counters in the buffer status
-- Optional `CONFIG_UAC2_STOP_STREAMS_ON_RESTART`
-- Playback with capture verified on the miniDSP 2x4 HD
+- `uac2_host_device_get_audio_start_time()`: when the first written audio went out on the bus, to line playback up with a recording
+- `UAC2_FLAG_STREAM_RESET_DEVICE_BUFFER`: the sound follows that time by the same delay in every play. Without it, a miniDSP 2x4 HD plays some streams exactly 1 ms later than others
+- `missed_frames` in the buffer status: USB frames that went without their audio, including 64 ms gaps that the USB Host Library doesn't report
+- A stream goes on after a failed transfer. It used to end without an event
+- `STREAM_ERROR` when the USB controller loses a stream's channel, and stop(), suspend() and close() no longer hang on it
+- Float, DSD and other non-PCM formats are never picked for playback
+- When a USB audio device isn't used, for example because it is UAC 1.0, an INFO log line says why
 
-Upgrading: the [CHANGELOG](components/usb_host_uac2/CHANGELOG.md)'s Breaking Changes sections list the calls that behave differently (0.2.0 returns new errors for oversized writes, undersized buffers and read-only controls, and two structs grew). [PROGRESS.md](PROGRESS.md) has the full history and the hardware test plan.
+Upgrading: the [CHANGELOG](components/usb_host_uac2/CHANGELOG.md)'s Breaking Changes sections list what to change in existing code. For 0.3.0, recompile: `uac2_host_buffer_status_t` grew, which also concerns hand-written bindings. [PROGRESS.md](PROGRESS.md) has the full history and the hardware test plan.
 
 ## Features
 
@@ -83,7 +82,7 @@ uac2_host_uninstall();
 From the ESP Component Registry:
 
 ```sh
-idf.py add-dependency "averyy/usb_host_uac2^0.2.0"
+idf.py add-dependency "averyy/usb_host_uac2^0.3.0"
 ```
 
 To track unreleased changes, depend on this repository instead:
@@ -99,7 +98,7 @@ For local development, a `path:` dependency on `components/usb_host_uac2` or `se
 
 ## Building
 
-Requires ESP-IDF 5.4 or newer; hardware-tested on 5.4.0, 6.0.3 and 6.1.
+Requires ESP-IDF 5.4 or newer; hardware-tested on 5.4.0 and 6.0.3 (0.2.0 also on 6.1).
 
 - On 5.4, use the latest 5.4.x: 5.4.2-5.4.4 fix USB Host Library bugs that affect audio (interface release while transfers complete, a device-close mutex leak, transfer sizes under heap poisoning, the S3 host channel count, external-hub teardown).
 - On 6.x the USB Host Library is the [`espressif/usb`](https://components.espressif.com/components/espressif/usb) component, and the manifest adds it automatically (1.6.0 or newer). It also fixes a root-port disconnect race that 5.x still has.

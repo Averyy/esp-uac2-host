@@ -183,7 +183,7 @@ void app_main(void)
 ## Installation
 
 ```sh
-idf.py add-dependency "averyy/usb_host_uac2^0.2.0"
+idf.py add-dependency "averyy/usb_host_uac2^0.3.0"
 ```
 
 To track unreleased changes, depend on the repository instead:
@@ -201,7 +201,7 @@ dependencies:
 
 ## Supported Devices
 
-- UAC 2.0 devices with a single clock domain, on ESP32-S3 at Full Speed. ESP-IDF 5.4 or newer (tested on 5.4.0, 6.0.3 and 6.1).
+- UAC 2.0 devices with a single clock domain, on ESP32-S3 at Full Speed. ESP-IDF 5.4 or newer (tested on 5.4.0 and 6.0.3, version 0.2.0 also on 6.1).
 - Tested with a miniDSP 2x4 HD (XMOS). Reports from other devices are welcome, working or not: [open an issue](https://github.com/Averyy/esp-uac2-host/issues) with the device's VID:PID, your ESP-IDF version and the driver's log.
 - UAC 1.0 devices: use Espressif's [`usb_host_uac`](https://components.espressif.com/components/espressif/usb_host_uac) 1.5.1 or newer alongside this driver. Its connect callback also reports UAC2 interfaces, so open only UAC1 interfaces from it: check the streaming interface's `bInterfaceProtocol` (0 is UAC1, 0x20 is UAC2). A VID/PID list isn't enough for a device that has both kinds. It checks only the device's first AudioControl interface: when that one is UAC2, 1.5.1 refuses every interface of the device (`ESP_ERR_NOT_SUPPORTED`), UAC1 ones included, and 1.5.0 and older crash in `uac_host_device_open()`'s cleanup ([esp-usb#650](https://github.com/espressif/esp-usb/issues/650)). This driver logs each UAC1 device it ignores at INFO level.
 
