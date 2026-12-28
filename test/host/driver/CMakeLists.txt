@@ -16,6 +16,10 @@ endif()
 
 project(uac2_host_driver_test)
 
+# Lets fake_usb_fail_next_task() make the driver's task creation fail
+idf_component_get_property(driver_lib usb_host_uac2 COMPONENT_LIB)
+target_compile_definitions(${driver_lib} PRIVATE xTaskCreatePinnedToCore=fake_usb_task_create)
+
 # Darwin longjmp() restores the signal mask process-wide, unblocking SIGALRM
 # on suspended FreeRTOS pthreads after a Unity assertion fails. Only the
 # running task may receive the POSIX port's tick signal. Use Unity's hooks

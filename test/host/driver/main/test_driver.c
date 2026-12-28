@@ -68,6 +68,8 @@ static void driver_cb(uint8_t addr, uint8_t iface_num, const uac2_host_driver_ev
 // callback between its ACTIVE check and its resubmit
 static atomic_int s_block_tx_done_ms;
 static atomic_bool s_tx_done_blocking;
+// The same for TRANSFER_ERROR
+static atomic_int s_block_transfer_error_ms;
 
 // esp_restart() runs shutdown handlers newest first. Registered before
 // install, this one runs after the driver's and jumps back instead of
@@ -94,9 +96,9 @@ static void unexpected_restart(void)
 }
 
 // Set by a test: the next TX_DONE callback calls esp_restart() (from the
-// driver's event task) and records how long the handlers took
+// driver's event task) and records how many ticks the handlers took
 static atomic_bool s_restart_in_tx_done;
-static atomic_llong s_restart_in_tx_done_us;
+static atomic_int s_restart_in_tx_done_ticks;
 
 static void device_cb(uac2_host_device_handle_t dev, const uac2_host_device_event_t event, void *arg)
 {
@@ -109,10 +111,12 @@ static void device_cb(uac2_host_device_handle_t dev, const uac2_host_device_even
         vTaskDelay(pdMS_TO_TICKS(block_ms));
         atomic_store(&s_tx_done_blocking, false);
     }
+    block_ms = event == UAC2_HOST_DEVICE_EVENT_TRANSFER_ERROR ? atomic_exchange(&s_block_transfer_error_ms, 0) : 0;
+    if (block_ms > 0) vTaskDelay(pdMS_TO_TICKS(block_ms));
     if (event == UAC2_HOST_DEVICE_EVENT_TX_DONE && atomic_exchange(&s_restart_in_tx_done, false)) {
-        int64_t t0 = esp_timer_get_time();
+        TickType_t t0 = xTaskGetTickCount();
         restart_and_return();
-        atomic_store(&s_restart_in_tx_done_us, esp_timer_get_time() - t0);
+        atomic_store(&s_restart_in_tx_done_ticks, (int)(xTaskGetTickCount() - t0));
     }
 }
 
@@ -228,6 +232,11 @@ static bool wait_until(bool (*cond)(void), int timeout_ms)
 
 static bool device_closed(void) { return fake_usb_stats().device_open_count == 0; }
 static bool device_freed(void)  { return fake_usb_stats().device_freed; }
+static bool device_inspected(void)
+{
+    fake_usb_stats_t st = fake_usb_stats();
+    return st.device_opens > 0 && st.device_open_count == 0;
+}
 
 // Writes 10 ms chunks until told to stop or the stream ends
 struct writer {
@@ -360,7 +369,7 @@ void setUp(void)
     for (int i = 0; i < 5; i++) atomic_store(&s_dev_events[i], 0);
     atomic_store(&s_block_tx_done_ms, 0);
     atomic_store(&s_restart_in_tx_done, false);
-    atomic_store(&s_restart_in_tx_done_us, -1);
+    atomic_store(&s_restart_in_tx_done_ticks, -1);
     memset(s_open, 0, sizeof(s_open));
     fake_usb_reset();
 }
@@ -401,6 +410,7 @@ void tearDown(void)
     TEST_ASSERT_EQUAL_MESSAGE(0, st.release_with_pending, "interface released with its transfers unfinished");
     TEST_ASSERT_EQUAL_MESSAGE(0, st.halt_while_active, "endpoint halted with a transfer executing");
     TEST_ASSERT_EQUAL_MESSAGE(0, st.alt0_with_urbs_in_flight, "SET_INTERFACE(0) with transfers in flight");
+    TEST_ASSERT_EQUAL_MESSAGE(0, st.clear_in_callback, "endpoint cleared from a transfer callback");
     TEST_ASSERT_EQUAL_MESSAGE(0, st.submit_on_inactive_alt, "transfer submitted to an alt the device is not running");
     TEST_ASSERT_EQUAL_MESSAGE(0, st.ctrl_in_unrounded, "IN control transfer not rounded to bMaxPacketSize0");
     TEST_ASSERT_EQUAL_MESSAGE(0, st.ctrl_bad_wlength, "GET CUR wLength not the control's size");
@@ -411,6 +421,16 @@ void tearDown(void)
 }
 
 // ── Discovery and lifecycle ──────────────────────────────────────
+
+static void test_install_without_memory_for_its_task(void)
+{
+    uac2_host_driver_config_t cfg = {.create_background_task = true, .task_priority = 5,
+                                     .stack_size = 8192, .core_id = 0, .callback = driver_cb};
+    fake_usb_fail_next_task();
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, uac2_host_install(&cfg));
+    attach_and_install();
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
 
 static void test_attached_device_reported_by_install_scan(void)
 {
@@ -473,6 +493,29 @@ static void test_malformed_configuration_not_reported(void)
     fake_usb_attach(cfg, sizeof(cfg));
     install(true);
     TEST_ASSERT_FALSE(wait_connect(UAC2_HOST_DRIVER_EVENT_TX_CONNECTED, NULL, NULL, 300));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+/** A UAC1 recording device (TE7022-style, 24-bit/96 kHz IN) gets no connect events and is not kept open. */
+static void test_uac1_device_not_reported(void)
+{
+    static const uint8_t cfg[] = {
+        0x09, 0x02, 0x4F, 0x00, 0x02, 0x01, 0x00, 0x80, 0x32,               // configuration, 79 B
+        0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00,               // AC, protocol 0 (UAC1)
+        0x09, 0x24, 0x01, 0x00, 0x01, 0x09, 0x00, 0x01, 0x01,               // header bcdADC 1.00, IF1
+        0x09, 0x04, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00,               // AS alt 0
+        0x09, 0x04, 0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00,               // AS alt 1
+        0x07, 0x24, 0x01, 0x02, 0x01, 0x01, 0x00,                           // UAC1 AS_GENERAL, PCM
+        0x0B, 0x24, 0x02, 0x01, 0x02, 0x03, 0x18, 0x01, 0x00, 0x77, 0x01,   // 2ch 24-bit 96k
+        0x09, 0x05, 0x82, 0x05, 0x46, 0x02, 0x01, 0x00, 0x00,               // iso IN 0x82, 582 B
+        0x07, 0x25, 0x01, 0x01, 0x00, 0x00, 0x00,
+    };
+    fake_usb_attach(cfg, sizeof(cfg));
+    install(true);
+    // Discovery opened the device to read its descriptors and closed it again
+    TEST_ASSERT_TRUE(wait_until(device_inspected, 1000));
+    connect_evt_t e;
+    TEST_ASSERT_EQUAL(pdFALSE, xQueueReceive(s_connects, &e, pdMS_TO_TICKS(100)));
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
 }
 
@@ -651,32 +694,46 @@ static void test_suspend_and_resume(void)
 
 static void test_teardown_after_channel_error(void)
 {
-    // A channel error halts the pipe with URBs still queued behind it
-    // (hcd_dwc.c). They never complete on their own, so suspend() falls back
-    // to halting, which returns at once on a halted pipe. The feedback
-    // endpoint has one URB, so an error there leaves nothing queued for stop().
     uint8_t addr = attach_and_install();
     uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
     vTaskDelay(pdMS_TO_TICKS(50));
-    fake_usb_error_halt_endpoint(0x01);
-    vTaskDelay(pdMS_TO_TICKS(20));
+
+    // suspend() comes before the driver has restarted the halted pipe
+    atomic_store(&s_block_transfer_error_ms, 50);
+    fake_usb_error_halt_endpoint(0x01, 1);
+    for (int i = 0; i < 100 && dev_events(UAC2_HOST_DEVICE_EVENT_TRANSFER_ERROR) == 0; i++) vTaskDelay(1);
     int64_t t0 = esp_timer_get_time();
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_suspend(dev));
     TEST_ASSERT_LESS_THAN(500000, esp_timer_get_time() - t0);
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_resume(dev));
     fake_usb_clear_out_stats();
     vTaskDelay(pdMS_TO_TICKS(100));
-    TEST_ASSERT_GREATER_THAN(50, fake_usb_stats().out_packets);   // the pipe was cleared
-
-    fake_usb_error_halt_endpoint(0x81);   // feedback, every 8 ms
-    vTaskDelay(pdMS_TO_TICKS(30));
-    t0 = esp_timer_get_time();
-    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
-    TEST_ASSERT_LESS_THAN(500000, esp_timer_get_time() - t0);
+    TEST_ASSERT_GREATER_THAN(50, fake_usb_stats().out_packets);
     TEST_ASSERT_EQUAL(0, dev_events(UAC2_HOST_DEVICE_EVENT_STREAM_ERROR));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
     TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_stop_gives_up_on_a_lost_channel(void)
+{
+    static const uint8_t eps[] = { 0x01, 0x81 };
+    for (int i = 0; i < 2; i++) {
+        uint8_t addr = attach_and_install();
+        uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+        TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+        vTaskDelay(pdMS_TO_TICKS(50));
+        fake_usb_lose_channel(eps[i]);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, uac2_host_device_stop(dev));
+        TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, uac2_host_device_close(dev));
+        TEST_ASSERT_EQUAL(0, fake_usb_stats().halt_while_active);
+        fake_usb_detach();
+        TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+        TEST_ASSERT_TRUE(wait_until(device_freed, 1000));
+        TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+    }
 }
 
 #if !CONFIG_UAC2_STOP_STREAMS_ON_RESTART
@@ -740,10 +797,10 @@ static void test_restart_stops_running_streams(void)
     atomic_store(&s_restart_in_tx_done, true);
     uint8_t chunk[288] = {0};
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_write(dev, chunk, sizeof(chunk), 100));   // re-arms TX_DONE
-    for (int i = 0; i < 100 && atomic_load(&s_restart_in_tx_done_us) < 0; i++) vTaskDelay(pdMS_TO_TICKS(5));
-    long long cb_us = atomic_load(&s_restart_in_tx_done_us);
-    TEST_ASSERT_GREATER_OR_EQUAL(0, cb_us);
-    TEST_ASSERT_LESS_THAN(50000, cb_us);
+    for (int i = 0; i < 100 && atomic_load(&s_restart_in_tx_done_ticks) < 0; i++) vTaskDelay(pdMS_TO_TICKS(5));
+    int cb_ticks = atomic_load(&s_restart_in_tx_done_ticks);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, cb_ticks);
+    TEST_ASSERT_LESS_THAN(pdMS_TO_TICKS(50), cb_ticks);
     TEST_ASSERT_EQUAL(set_interface_calls, fake_usb_stats().set_interface_calls);
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_get_stream_info(dev, &info));
     TEST_ASSERT_TRUE(info.active);
@@ -890,6 +947,25 @@ static void test_unplug_while_idle_open(void)
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, uac2_host_device_start(dev, &k_tx_48k));
     TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
     TEST_ASSERT_TRUE(wait_until(device_freed, 1000));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_unplug_during_open(void)
+{
+    // DEV_GONE arrives before open() has linked the device into the driver's
+    // list. Missing it would leave a handle that never reports the unplug.
+    uint8_t addr = attach_and_install();
+    fake_usb_detach_during_open();
+    uac2_host_device_handle_t dev = NULL;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, try_open(addr, TX_IFACE, &dev));
+    TEST_ASSERT_TRUE(wait_until(device_freed, 1000));
+
+    fake_usb_attach(NULL, 0);
+    TEST_ASSERT_TRUE(wait_connect(UAC2_HOST_DRIVER_EVENT_TX_CONNECTED, &addr, NULL, 1000));
+    dev = open_iface(addr, TX_IFACE);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
 }
 
@@ -1390,6 +1466,46 @@ static void test_clock_set_before_alt_enabled(void)
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
 }
 
+static void test_device_buffer_reset_through_another_alt(void)
+{
+    uint8_t addr = attach_and_install();
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    uac2_host_stream_config_t config = k_tx_48k;    // alt 1
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &config));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL_HEX32(0x10, fake_usb_stats().alts_selected);
+
+    config.flags = UAC2_FLAG_STREAM_RESET_DEVICE_BUFFER;
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &config));
+    TEST_ASSERT_EQUAL_HEX32(0x1021, fake_usb_stats().alts_selected);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_suspend(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_resume(dev));
+    TEST_ASSERT_EQUAL_HEX8(0x21, fake_usb_stats().alts_selected & 0xFF);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+
+    config.flags = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &config));
+    TEST_ASSERT_EQUAL_HEX8(0x01, fake_usb_stats().alts_selected & 0xFF);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+
+    config.flags = UAC2_FLAG_STREAM_RESET_DEVICE_BUFFER;
+    // Refused by the device: the stream starts without the reset
+    fake_usb_fail_next_alt(2, false);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &config));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+
+    fake_usb_fail_next_alt(2, true);
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, uac2_host_device_start(dev, &config));
+    TEST_ASSERT_EQUAL(0, fake_usb_stats().interfaces_claimed);
+    TEST_ASSERT_TRUE(fake_usb_release_hung_ctrl());
+    vTaskDelay(pdMS_TO_TICKS(50));      // the late reply reaches the driver
+
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &config));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
 static void test_all_channel_controls_fall_back_when_master_stalls(void)
 {
     uint8_t addr = attach_and_install();
@@ -1737,6 +1853,329 @@ static void test_buffer_status_counts_underruns_and_drops(void)
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
 }
 
+static uint32_t missed_frames(uac2_host_device_handle_t dev)
+{
+    uac2_host_buffer_status_t bs;
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_get_buffer_status(dev, &bs));
+    return bs.missed_frames;
+}
+
+static atomic_int s_hog_ms;
+
+static void wait_until_a_urb_completes(void)
+{
+    uint64_t packets = fake_usb_stats().out_packets;
+    TickType_t start = xTaskGetTickCount();
+    while (fake_usb_stats().out_packets == packets && xTaskGetTickCount() - start < pdMS_TO_TICKS(10)) {
+    }
+}
+
+// Keeps the CPU from the driver's event task for s_hog_ms at a time, from
+// just when a URB has completed
+static void hog_task(void *arg)
+{
+    TaskHandle_t waiter = arg;
+    int ms;
+    while ((ms = atomic_load(&s_hog_ms)) > 0) {
+        wait_until_a_urb_completes();
+        TickType_t start = xTaskGetTickCount();
+        while (xTaskGetTickCount() - start < pdMS_TO_TICKS(ms)) {
+        }
+        vTaskDelay(1);
+    }
+    xTaskNotifyGive(waiter);
+    vTaskDelete(NULL);
+}
+
+static void test_missed_frames_are_counted(void)
+{
+    uint8_t addr = attach_and_install();
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    static uint8_t audio[288 * 90];
+    memset(audio, 1, sizeof(audio));
+
+    // The first callback holds the event task until the pipe has run dry, with
+    // the written audio still in the ring: only start-up silence is late
+    atomic_store(&s_block_tx_done_ms, 20);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+    vTaskDelay(pdMS_TO_TICKS(10));
+    TEST_ASSERT_EQUAL(0, atomic_load(&s_block_tx_done_ms));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_write(dev, audio, sizeof(audio), 50));
+    vTaskDelay(pdMS_TO_TICKS(60));
+    TEST_ASSERT_EQUAL(0, fake_usb_stats().out_empty_frames);
+    TEST_ASSERT_EQUAL(0, missed_frames(dev));
+
+    // Callbacks that are late while the pipe stays full, first for a long time
+    for (int ms = 2; ms <= 5; ms++) {
+        atomic_store(&s_hog_ms, ms);
+        TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(hog_task, "hog", 4096, xTaskGetCurrentTaskHandle(), 7, NULL));
+        vTaskDelay(pdMS_TO_TICKS(ms == 2 ? 800 : 40));
+        atomic_store(&s_hog_ms, 0);
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        vTaskDelay(pdMS_TO_TICKS(40));
+        TEST_ASSERT_EQUAL(fake_usb_stats().out_empty_frames, missed_frames(dev));
+    }
+
+    // One that lets it run dry
+    uint32_t before = missed_frames(dev);
+    atomic_store(&s_block_tx_done_ms, 100);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_write(dev, audio, 288 * 10, 50));
+    vTaskDelay(pdMS_TO_TICKS(200));
+    printf("    %u frames missed while a callback blocked for 100 ms\n", (unsigned)(missed_frames(dev) - before));
+    TEST_ASSERT_GREATER_THAN(before + 60, missed_frames(dev));
+    TEST_ASSERT_EQUAL(fake_usb_stats().out_empty_frames, missed_frames(dev));
+
+    static const usb_transfer_status_t bad[] = { USB_TRANSFER_STATUS_SKIPPED, USB_TRANSFER_STATUS_ERROR };
+    for (int i = 0; i < 2; i++) {
+        before = missed_frames(dev);
+        fake_usb_fail_out_urbs(bad[i], 4);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        TEST_ASSERT_EQUAL(before + 4 * CONFIG_UAC2_NUM_PACKETS_PER_URB, missed_frames(dev));
+    }
+
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+    TEST_ASSERT_EQUAL(0, missed_frames(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+// The next URB fails before the driver has seen the one before it complete, so
+// the pipe is already halted when it submits that one again
+static void fail_behind_a_completed_urb(void)
+{
+    wait_until_a_urb_completes();
+    fake_usb_error_halt_endpoint(0x01, 1);
+    TickType_t start = xTaskGetTickCount();
+    while (xTaskGetTickCount() - start < pdMS_TO_TICKS(6)) {
+    }
+}
+
+static void test_audio_lost_with_a_failed_transfer_is_counted(void)
+{
+    uint8_t addr = attach_and_install();
+    static uint8_t audio[288 * 90];
+    memset(audio, 1, sizeof(audio));
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    for (int playing = 0; playing < 2; playing++) {
+        fake_usb_clear_out_stats();
+        TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+        TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_write(dev, audio, sizeof(audio), 100));
+        if (playing) vTaskDelay(pdMS_TO_TICKS(30));
+        fail_behind_a_completed_urb();
+        vTaskDelay(pdMS_TO_TICKS(200));
+        uint32_t lost = (uint32_t)((sizeof(audio) - fake_usb_stats().out_nonzero_bytes) / 288);
+        TEST_ASSERT_GREATER_THAN(0, lost);
+        // More if starting again took longer than what was lost
+        TEST_ASSERT_GREATER_OR_EQUAL(lost, missed_frames(dev));
+        TEST_ASSERT_LESS_OR_EQUAL(lost + 6, missed_frames(dev));
+        TEST_ASSERT_GREATER_THAN(0, uac2_host_device_get_audio_start_time(dev));
+        TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    }
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+
+    // A callback that holds the stream up for 60 ms before it can go on
+    for (int rx = 0; rx < 2; rx++) {
+        dev = open_iface(addr, rx ? RX_IFACE : TX_IFACE);
+        TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, rx ? &k_rx_48k : &k_tx_48k));
+        if (!rx) TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_write(dev, audio, sizeof(audio), 100));
+        vTaskDelay(pdMS_TO_TICKS(40));
+        atomic_store(&s_block_transfer_error_ms, 60);
+        fake_usb_error_halt_endpoint(rx ? 0x82 : 0x01, 1);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        TEST_ASSERT_INT_WITHIN(8, 66, missed_frames(dev));
+        TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+        TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    }
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_frames_longer_than_a_millisecond_are_no_gap(void)
+{
+    uint8_t addr = attach_and_install();
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    writer_t *w = &s_writer;
+    fake_timer_set_frame_excess(500);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+    writer_start(w, dev);
+    vTaskDelay(pdMS_TO_TICKS(2500));
+    TEST_ASSERT_EQUAL(0, missed_frames(dev));
+
+    // A real gap is counted once, however long the stream goes on
+    writer_join(w);
+    atomic_store(&s_block_tx_done_ms, 50);
+    for (int i = 0; i < 6; i++) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        TEST_ASSERT_GREATER_THAN(20, missed_frames(dev));
+        TEST_ASSERT_EQUAL(fake_usb_stats().out_empty_frames, missed_frames(dev));
+    }
+
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_audio_start_time_is_when_the_first_audio_goes_out(void)
+{
+    uint8_t addr = attach_and_install();
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    writer_t *w = &s_writer;
+    for (int run = 0; run < 2; run++) {
+        fake_usb_clear_out_stats();
+        TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+        int64_t submitted = uac2_host_device_get_start_time(dev);
+        if (run == 1) vTaskDelay(pdMS_TO_TICKS(40));
+        TEST_ASSERT_EQUAL_INT64(0, uac2_host_device_get_audio_start_time(dev));
+
+        writer_start(w, dev);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        int64_t went_out = fake_usb_stats().first_audio_us;
+        int64_t reported = uac2_host_device_get_audio_start_time(dev);
+        printf("    first audio %lld us after start(), reported %lld us\n",
+               (long long)(went_out - submitted), (long long)(reported - submitted));
+        TEST_ASSERT_INT64_WITHIN(2000, went_out, reported);
+
+        // A gap later on leaves it where it was
+        writer_join(w);
+        atomic_store(&s_block_tx_done_ms, 50);
+        vTaskDelay(pdMS_TO_TICKS(250));
+        TEST_ASSERT_INT64_WITHIN(2000, went_out, uac2_host_device_get_audio_start_time(dev));
+
+        TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+        TEST_ASSERT_EQUAL_INT64(0, uac2_host_device_get_audio_start_time(dev));
+    }
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_streams_go_on_after_a_channel_error(void)
+{
+    uint8_t addr = attach_and_install();
+    uac2_host_device_handle_t tx = open_iface(addr, TX_IFACE);
+    uac2_host_device_handle_t rx = open_iface(addr, RX_IFACE);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(tx, &k_tx_48k));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(rx, &k_rx_48k));
+    writer_t *w = &s_writer;
+    writer_start(w, tx);
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    // Playback: the three URBs of the pipe are lost, then it goes on
+    fake_usb_error_halt_endpoint(0x01, 1);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    fake_usb_clear_out_stats();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_GREATER_THAN(80, fake_usb_stats().out_packets);
+    TEST_ASSERT_GREATER_OR_EQUAL(CONFIG_UAC2_NUM_ISOC_URBS * CONFIG_UAC2_NUM_PACKETS_PER_URB, missed_frames(tx));
+    TEST_ASSERT_LESS_OR_EQUAL(CONFIG_UAC2_NUM_ISOC_URBS * CONFIG_UAC2_NUM_PACKETS_PER_URB + 6, missed_frames(tx));
+
+    // Feedback: a new rate still arrives
+    fake_usb_error_halt_endpoint(0x81, 1);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    fake_usb_set_feedback_q16(0x00300100);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    TEST_ASSERT_EQUAL_HEX32(0x00300100, uac2_host_device_get_feedback(tx));
+
+    // Capture
+    fake_usb_error_halt_endpoint(0x82, 1);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    TEST_ASSERT_GREATER_THAN(20 * 288, drain_capture(rx, 100, NULL));
+    TEST_ASSERT_GREATER_THAN(0, missed_frames(rx));
+    TEST_ASSERT_EQUAL(2, dev_events(UAC2_HOST_DEVICE_EVENT_TRANSFER_ERROR));
+    TEST_ASSERT_EQUAL(0, dev_events(UAC2_HOST_DEVICE_EVENT_STREAM_ERROR));
+
+    // One failure after the other ends the stream, and only that one
+    fake_usb_error_halt_endpoint(0x01, 1000);
+    writer_wait_end(w, 1000);
+    TEST_ASSERT_EQUAL(1, dev_events(UAC2_HOST_DEVICE_EVENT_STREAM_ERROR));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(tx));
+    fake_usb_error_halt_endpoint(0x01, 0);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(tx, &k_tx_48k));
+    TEST_ASSERT_GREATER_THAN(20 * 288, drain_capture(rx, 100, NULL));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(tx));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(rx));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(tx));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(rx));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_stream_that_stands_still_is_reported(void)
+{
+    for (int lost_before_start = 0; lost_before_start < 2; lost_before_start++) {
+        uint8_t addr = attach_and_install();
+        uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+        atomic_store(&s_dev_events[UAC2_HOST_DEVICE_EVENT_STREAM_ERROR], 0);
+        if (lost_before_start) fake_usb_lose_channel(0x01);
+        TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+        vTaskDelay(pdMS_TO_TICKS(100));
+        fake_usb_lose_channel(0x01);
+        int64_t t0 = esp_timer_get_time();
+        while (dev_events(UAC2_HOST_DEVICE_EVENT_STREAM_ERROR) == 0 && esp_timer_get_time() - t0 < 2000000) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        printf("    channel lost %s: reported after %lld ms\n", lost_before_start ? "before start()" : "while playing",
+               (long long)(esp_timer_get_time() - t0) / 1000);
+        TEST_ASSERT_EQUAL(1, dev_events(UAC2_HOST_DEVICE_EVENT_STREAM_ERROR));
+
+        // Known to be lost, so stop() doesn't wait another second for it
+        t0 = esp_timer_get_time();
+        TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, uac2_host_device_stop(dev));
+        TEST_ASSERT_LESS_THAN(500000, esp_timer_get_time() - t0);
+        fake_usb_detach();
+        TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+        TEST_ASSERT_TRUE(wait_until(device_freed, 1000));
+        TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+    }
+}
+
+static void test_a_write_may_end_inside_a_frame(void)
+{
+    uint8_t addr = attach_and_install();
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+    static uint8_t audio[6 * 960];
+    for (size_t i = 0; i < sizeof(audio); i++) audio[i] = i % 6 + 1;
+    size_t half = sizeof(audio) / 2 + 2;
+    fake_usb_clear_out_stats();
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_write(dev, audio, half, 100));
+    vTaskDelay(pdMS_TO_TICKS(60));      // the ring runs dry
+    uac2_host_buffer_status_t bs;
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_get_buffer_status(dev, &bs));
+    TEST_ASSERT_EQUAL(0, bs.ring_bytes);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_write(dev, audio + half, sizeof(audio) - half, 100));
+    vTaskDelay(pdMS_TO_TICKS(60));
+    TEST_ASSERT_EQUAL(0, fake_usb_stats().out_misplaced_bytes);
+    TEST_ASSERT_EQUAL(sizeof(audio), fake_usb_stats().out_nonzero_bytes);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+
+    // What waits for its rest doesn't keep a write as large as the ring out
+    dev = open_iface_buffered(addr, TX_IFACE, 4096, 0);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+    for (int i = 0; i < 3; i++) TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_write(dev, audio, 4096, 200));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+static void test_tx_done_comes_again_after_a_write_timed_out(void)
+{
+    uint8_t addr = attach_and_install();
+    uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+    static uint8_t audio[28800];        // the whole ring
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_write(dev, audio, sizeof(audio), 100));
+    int before = dev_events(UAC2_HOST_DEVICE_EVENT_TX_DONE);
+    for (int i = 0; i < 200 && dev_events(UAC2_HOST_DEVICE_EVENT_TX_DONE) == before; i++) vTaskDelay(1);
+    before = dev_events(UAC2_HOST_DEVICE_EVENT_TX_DONE);
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, uac2_host_device_write(dev, audio, sizeof(audio), 0));
+    vTaskDelay(pdMS_TO_TICKS(20));
+    TEST_ASSERT_EQUAL(before + 1, dev_events(UAC2_HOST_DEVICE_EVENT_TX_DONE));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
+    TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
 static void test_playback_and_capture_together(void)
 {
     uint8_t addr = attach_and_install();
@@ -1832,11 +2271,13 @@ static void run_all_tests(void *arg)
 {
     (void)arg;
     UNITY_BEGIN();
+    RUN_TEST(test_install_without_memory_for_its_task);
     RUN_TEST(test_attached_device_reported_by_install_scan);
     RUN_TEST(test_device_attached_after_install_reported);
     RUN_TEST(test_reinstall_with_device_attached);
     RUN_TEST(test_uninstall_refused_while_interface_open);
     RUN_TEST(test_malformed_configuration_not_reported);
+    RUN_TEST(test_uac1_device_not_reported);
     RUN_TEST(test_concurrent_uninstalls);
     RUN_TEST(test_manual_pump_uninstall_from_pump_task);
     RUN_TEST(test_manual_pump_uninstall_from_other_task);
@@ -1844,11 +2285,15 @@ static void run_all_tests(void *arg)
     RUN_TEST(test_playback_follows_feedback_drift);
     RUN_TEST(test_suspend_and_resume);
     RUN_TEST(test_teardown_after_channel_error);
+    RUN_TEST(test_streams_go_on_after_a_channel_error);
+    RUN_TEST(test_stream_that_stands_still_is_reported);
+    RUN_TEST(test_stop_gives_up_on_a_lost_channel);
     RUN_TEST(test_stop_waits_for_a_callback_mid_resubmit);
     RUN_TEST(test_restart_stops_running_streams);
     RUN_TEST(test_io_after_close_is_invalid_state);
     RUN_TEST(test_unplug_during_playback_then_replug);
     RUN_TEST(test_unplug_while_idle_open);
+    RUN_TEST(test_unplug_during_open);
     RUN_TEST(test_start_after_unplug_before_close_refused);
     RUN_TEST(test_failed_urb_allocation_rolls_back);
     RUN_TEST(test_control_timeout_orphan_then_late_reply);
@@ -1872,6 +2317,7 @@ static void run_all_tests(void *arg)
     RUN_TEST(test_unadvertised_sample_rate_refused);
     RUN_TEST(test_rate_beyond_the_ranges_read_not_refused);
     RUN_TEST(test_clock_set_before_alt_enabled);
+    RUN_TEST(test_device_buffer_reset_through_another_alt);
     RUN_TEST(test_all_channel_controls_fall_back_when_master_stalls);
     RUN_TEST(test_read_only_controls_left_alone);
     RUN_TEST(test_all_read_only_controls_refused);
@@ -1882,6 +2328,12 @@ static void run_all_tests(void *arg)
     RUN_TEST(test_start_falls_back_to_an_alt_the_host_can_fit);
     RUN_TEST(test_buffer_status_tracks_queued_audio);
     RUN_TEST(test_buffer_status_counts_underruns_and_drops);
+    RUN_TEST(test_missed_frames_are_counted);
+    RUN_TEST(test_audio_lost_with_a_failed_transfer_is_counted);
+    RUN_TEST(test_frames_longer_than_a_millisecond_are_no_gap);
+    RUN_TEST(test_a_write_may_end_inside_a_frame);
+    RUN_TEST(test_tx_done_comes_again_after_a_write_timed_out);
+    RUN_TEST(test_audio_start_time_is_when_the_first_audio_goes_out);
     RUN_TEST(test_playback_and_capture_together);
     RUN_TEST(test_close_capture_while_playback_runs);
     RUN_TEST(test_unplug_during_playback_and_capture);

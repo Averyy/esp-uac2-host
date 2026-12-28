@@ -108,6 +108,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         FUZZ_ASSERT(walk_is_safe(d, (uint16_t)size));
         for (int i = 0; i < info.num_as_ifaces; i++) {
             check_alt_claimable(d, &info.as_ifaces[i]);
+            // Packet sizing and the application's sample layout rely on it
+            FUZZ_ASSERT(info.as_ifaces[i].sub_slot_size >= 1 && info.as_ifaces[i].sub_slot_size <= 4);
         }
     }
 

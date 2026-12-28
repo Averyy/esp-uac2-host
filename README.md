@@ -36,7 +36,7 @@ Upgrading: the [CHANGELOG](components/usb_host_uac2/CHANGELOG.md)'s Breaking Cha
 - Clock control: get and set the rate, query ranges, check validity
 - Volume and mute through the feature unit, with percent helpers and all-channel helpers that fall back to per-channel controls when a master control fails
 - Suspend and resume without reallocating
-- Stream info, buffer status (queued and in-flight audio) and a first-frame timestamp for measurement sync
+- Stream info, buffer status (queued and in-flight audio) and the time the first audio went out, for lining playback up with a recording
 - Teardown that survives hot-unplug; a stream that keeps failing is stopped and reported (`STREAM_ERROR`)
 
 ## Quick start
@@ -186,19 +186,20 @@ idf.py -B build-smoke -DSDKCONFIG=build-smoke/sdkconfig \
 You don't need audio hardware for the other tests, and CI runs them on every pull request:
 
 - `IDF_PATH=~/esp/esp-idf test/host/run.sh`: the descriptor parser against the captured miniDSP descriptor and malformed variants, and hour-long simulated playback streams that must send exactly the samples the rate asks for.
-- `test/host/driver/run.sh` (with ESP-IDF activated): the real driver on the ESP-IDF Linux target against a fake USB Host Library that simulates unplugs, control timeouts, endpoint failures and other descriptors. Its 53 tests check what goes over the bus (lost or repeated audio bytes, inserted silence) and every USB Host rule the real library enforces.
+- `test/host/driver/run.sh` (with ESP-IDF activated): the real driver on the ESP-IDF Linux target against a fake USB Host Library that simulates unplugs, control timeouts, endpoint failures and other descriptors. Its 66 tests check what goes over the bus (lost or repeated audio bytes, inserted silence) and every USB Host rule the real library enforces.
 - `test/host/fuzz.sh`: a libFuzzer target over the parser (needs clang with libFuzzer).
 
 ## Known limitations
 
 - Playback and capture at the same time is opt-in (see [Configuration](#configuration)). Without the custom FIFO split, ESP-IDF's presets leave only 128 bytes for incoming packets, so the driver refuses a stream while one in the other direction runs. The split lowers the largest playback packet from 600 to 360 bytes. On ESP-IDF 6.x, stopping one stream while the other keeps running can take up to 10 RTOS ticks inside `usb_host_interface_release()`.
 - A miniDSP 2x4 HD sometimes goes silent when the ESP32 is hardware-reset (reset pin, flashing) mid-stream with VBUS up: it keeps accepting USB audio but outputs nothing until it's power-cycled or rebooted with its own HID reboot command. The host can't detect this, and 0.1.3 does it too. In controlled tests, 2 of 8 such resets did it. Software restarts (`esp_restart()`), resets with no stream running and unplugging the cable didn't trigger it.
+- The ESP32-S3's USB controller can lose an isochronous or interrupt endpoint for good: when ESP-IDF starts a transfer just as a 1 ms USB frame ends, the transfer sometimes never runs and never reports an error ([esp-usb#627](https://github.com/espressif/esp-usb/issues/627)). On a 2x4 HD this hit about one in 2,000 transfers started within 2 µs of the frame's end, and roughly one in 250,000 at ordinary timing. It affects every USB class driver. For audio it means playback stops: `uac2_host_device_write()` times out, and `uac2_host_device_stop()` and `uac2_host_device_close()` return `ESP_ERR_TIMEOUT` after about a second. To recover, power-cycle the port with `usb_host_lib_set_root_port_power(false)`, wait for the disconnect, close the interface, and switch the port on again. An application can avoid the fault by delaying such starts until the frame boundary has passed; [minidsp-open](https://github.com/Averyy/minidsp-open/blob/main/docs/bug-usb-hid-write-stall.md) does it with a linker `--wrap` around `usb_dwc_hal_chan_activate()`.
 - Single-clock UAC2 devices only.
 - `uac2_host_device_set_sample_rate()` is refused while any stream on the device is started or suspended; `uac2_host_device_start()` applies the stream's own rate.
 - Full-speed audio data endpoints must use `bInterval = 1`.
 - 44.1 kHz on an asynchronous playback endpoint needs its feedback endpoint; implicit feedback isn't supported.
-- Only a device's first 8 streaming alt settings are used.
-- UAC2 only. For UAC1 devices, run Espressif's [`usb_host_uac`](https://components.espressif.com/components/espressif/usb_host_uac) alongside it. Its connect callback also reports UAC2 interfaces, so open only UAC1 devices from it (check `bInterfaceProtocol` or VID/PID).
+- Only a device's first 8 PCM streaming alt settings are used.
+- UAC2 only. For UAC1 devices, run Espressif's [`usb_host_uac`](https://components.espressif.com/components/espressif/usb_host_uac) 1.5.1 or newer alongside it. Its connect callback also reports UAC2 interfaces, so open only UAC1 interfaces from it: check the streaming interface's `bInterfaceProtocol` (0 is UAC1, 0x20 is UAC2). A VID/PID list isn't enough for a device that has both kinds. It checks only the device's first AudioControl interface: when that one is UAC2, 1.5.1 refuses every interface of the device (`ESP_ERR_NOT_SUPPORTED`), UAC1 ones included, and 1.5.0 and older crash in `uac_host_device_open()`'s cleanup ([esp-usb#650](https://github.com/espressif/esp-usb/issues/650)). This driver logs each UAC1 device it ignores at INFO level.
 
 If one of these gets in your way, or you hit something that isn't listed, please [open an issue](https://github.com/Averyy/esp-uac2-host/issues).
 

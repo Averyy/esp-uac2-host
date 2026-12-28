@@ -22,7 +22,7 @@ ESP-IDF component layered on the ESP-IDF USB Host Library: it discovers UAC2 str
 2. **Both directions:** isochronous OUT (playback) and IN (capture).
 3. **Whatever format the device offers:** rates, bit depths and channel counts come from the device; the caller picks.
 4. **Blocking read/write** over a ring buffer, as in Espressif's UAC1 driver.
-5. **Start timestamp:** `uac2_host_device_get_start_time()` returns the `esp_timer_get_time()` value at the first isochronous submit, for measurement sync.
+5. **Start timestamp:** `uac2_host_device_get_audio_start_time()` returns the `esp_timer_get_time()` value at which the first written audio went out, for measurement sync. `uac2_host_device_get_start_time()` is the first isochronous submit, 12 to 13 ms earlier.
 6. **Opens by address, not VID/PID:** the driver reports `addr` + `iface_num` for every UAC2 streaming interface (including devices attached before install); the caller decides what to open.
 7. **Lightweight:** isochronous buffers must be internal DMA memory; ring buffer storage comes from `malloc` and can live in PSRAM.
 

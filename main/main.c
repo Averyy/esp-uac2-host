@@ -816,6 +816,24 @@ static void tone_fade_out_and_drain(app_state_t *app, tone_gen_t *gen, uint8_t *
     vTaskDelay(ticks + 1);
 }
 
+static uint32_t missed_frames(uac2_host_device_handle_t dev)
+{
+    uac2_host_buffer_status_t status = {0};
+    esp_err_t err = uac2_host_device_get_buffer_status(dev, &status);
+    return err == ESP_OK ? status.missed_frames : UINT32_MAX;
+}
+
+/** Whether every USB frame of a stream carried its packet. */
+static bool no_frames_missed(uint32_t missed, const char *what)
+{
+    if (missed != 0) {
+        ESP_LOGE(TAG, "  %s: %" PRId32 " USB frames without their packet", what, (int32_t)missed);
+        return false;
+    }
+    ESP_LOGI(TAG, "  %s: no USB frame missed its packet", what);
+    return true;
+}
+
 // ── Streaming helper ─────────────────────────────────────────────
 
 static int stream_tone(app_state_t *app, uint32_t sample_rate,
@@ -895,6 +913,9 @@ static int stream_tone(app_state_t *app, uint32_t sample_rate,
     int seconds = (int)(writes / writes_per_sec);
     tone_fade_out_and_drain(app, &gen, tone_buf,
                             tone_chunk_bytes(sample_rate, bit_depth, TONE_BUF_MS, &frame_remainder));
+    if (app->dev_connected && !no_frames_missed(missed_frames(app->uac2_dev), "stream_tone")) {
+        seconds = 0;
+    }
 
     t0 = esp_timer_get_time();
     uac2_host_device_stop(app->uac2_dev);
@@ -1000,9 +1021,6 @@ static bool duplex_stream(app_state_t *app, uac2_host_device_handle_t rx_dev, to
         return false;
     }
     uint32_t rx_bytes_per_sec = rx_info.sample_freq * rx_info.channels * rx_info.sub_slot_size;
-    ESP_LOGI(TAG, "  duplex: RX alt %d, %dch %d-bit in %d-byte slots, %" PRIu32 " B/s",
-             rx_info.alt_setting, rx_info.channels, rx_info.bit_resolution,
-             rx_info.sub_slot_size, rx_bytes_per_sec);
 
     uint32_t frame_remainder = 0;
     uint32_t writes_per_sec = 1000 / TONE_BUF_MS;
@@ -1016,6 +1034,7 @@ static bool duplex_stream(app_state_t *app, uac2_host_device_handle_t rx_dev, to
     int64_t end = start + (int64_t)DUPLEX_STREAM_SEC * 1000000;
     int64_t warmup_end = start + 1000000;
     int64_t warmup_bytes_at = 0;
+    uint32_t tx_missed = 0, rx_missed = 0;
     int last_sec = 0;
     while (app->dev_connected && esp_timer_get_time() < end) {
         uint32_t buf_size = tone_chunk_bytes(48000, 24, TONE_BUF_MS, &frame_remainder);
@@ -1034,17 +1053,27 @@ static bool duplex_stream(app_state_t *app, uac2_host_device_handle_t rx_dev, to
         if (warmup_bytes_at == 0 && now >= warmup_end) {
             warmup_bytes_at = now;
             rx_bytes_after_warmup = rx_bytes;
+            esp_log_level_set(TAG, ESP_LOG_INFO);
+            tx_missed = missed_frames(app->uac2_dev);
+            rx_missed = missed_frames(rx_dev);
         }
         int sec = (int)((now - start) / 1000000);
         if (sec != last_sec) {
             last_sec = sec;
-            ESP_LOGI(TAG, "  duplex %d sec: %" PRIu32 " writes, %" PRIu64 " bytes captured",
-                     sec, writes, rx_bytes);
+            ESP_LOGI(TAG, "  duplex %d sec: %" PRIu32 " writes, %" PRIu64 " bytes captured, %" PRIu32
+                     " + %" PRIu32 " frames missed", sec, writes, rx_bytes,
+                     missed_frames(app->uac2_dev), missed_frames(rx_dev));
         }
     }
 
     int64_t elapsed_us = esp_timer_get_time() - start;
     int64_t measured_us = esp_timer_get_time() - warmup_bytes_at;
+    uint32_t tx_missed_later = missed_frames(app->uac2_dev) - tx_missed;
+    uint32_t rx_missed_later = missed_frames(rx_dev) - rx_missed;
+    esp_log_level_set(TAG, ESP_LOG_INFO);
+    ESP_LOGI(TAG, "  duplex: RX alt %d, %dch %d-bit in %d-byte slots, %" PRIu32 " B/s",
+             rx_info.alt_setting, rx_info.channels, rx_info.bit_resolution,
+             rx_info.sub_slot_size, rx_bytes_per_sec);
     uint64_t measured_bytes = rx_bytes - rx_bytes_after_warmup;
     double rx_rate = measured_us > 0 ? (double)measured_bytes * 1e6 / (double)measured_us : 0.0;
     // Writes block once the ring buffer is full, so playback that kept the
@@ -1076,7 +1105,13 @@ static bool duplex_stream(app_state_t *app, uac2_host_device_handle_t rx_dev, to
     if (!full) {
         ESP_LOGE(TAG, "  duplex: ended after %" PRId64 " ms of %d s", elapsed_us / 1000, DUPLEX_STREAM_SEC);
     }
-    return tx_ok && rx_ok && full;
+    // This task runs above the driver's: refilling the ring buffer, which ran
+    // dry while capture started, keeps the driver waiting for more than its 9 ms
+    ESP_LOGI(TAG, "  duplex: in the first second, %" PRIu32 " playback and %" PRIu32
+             " capture frames without their packet", tx_missed, rx_missed);
+    bool tx_whole = no_frames_missed(tx_missed_later, "duplex playback");
+    bool rx_whole = no_frames_missed(rx_missed_later, "duplex capture");
+    return tx_ok && rx_ok && full && tx_whole && rx_whole;
 }
 #endif
 
@@ -1154,11 +1189,15 @@ static void run_live_duplex_guard_check(app_state_t *app)
         (void)feed_tone_for_writes(app, app->uac2_dev, &gen, (500 / TONE_BUF_MS), NULL);
     }
 
+    // This task runs above the driver's, so several log lines in a row would
+    // keep the driver from refilling the playback that is running
+    esp_log_level_set(TAG, ESP_LOG_WARN);
     esp_err_t rx_start_err = uac2_host_device_start(rx_dev, &rx_cfg);
-    ESP_LOGI(TAG, "  start RX while TX active: %s", esp_err_to_name(rx_start_err));
 #if CONFIG_UAC2_ALLOW_DUPLEX
     bool streamed = tx_start_err == ESP_OK && rx_start_err == ESP_OK && duplex_stream(app, rx_dev, &gen);
 #endif
+    esp_log_level_set(TAG, ESP_LOG_INFO);
+    ESP_LOGI(TAG, "  start RX while TX active: %s", esp_err_to_name(rx_start_err));
     if (rx_start_err == ESP_OK) {
         uac2_host_device_stop(rx_dev);
     }
@@ -1719,6 +1758,12 @@ static void run_stream_tests(app_state_t *app)
                 uac2_host_device_write(app->uac2_dev, tbuf, bsz, 100);
             }
             tone_fade_out_and_drain(app, &gen, tbuf, bsz);
+            int64_t audio_delay = uac2_host_device_get_audio_start_time(app->uac2_dev) - start_time;
+            ESP_LOGI(TAG, "  [%d] first audio went out %" PRId64 " us after start", iter, audio_delay);
+            if (audio_delay < 3000 || audio_delay > 50000) {
+                ESP_LOGW(TAG, "  [%d] audio start time outside expected range!", iter);
+                t5_pass = false;
+            }
             uac2_host_device_stop(app->uac2_dev);
             vTaskDelay(pdMS_TO_TICKS(200));
         }

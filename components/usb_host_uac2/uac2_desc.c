@@ -214,41 +214,56 @@ static void parse_ac_entity(const uint8_t *desc, uac2_device_info_t *info)
 
 // ── AS descriptor parsing ───────────────────────────────────────────
 
-static void parse_as_general(const uint8_t *desc, uac2_as_iface_t *as)
+/** Sets *formats to bmFormats, unless the descriptor is too short to hold it. */
+static void parse_as_general(const uint8_t *desc, uac2_as_iface_t *as, uint32_t *formats)
 {
     if (desc[0] < 16) return;  // UAC2 AS General minimum
     as->terminal_link = desc[3];
     as->format_type = desc[5];
     as->nr_channels = desc[10];
+    *formats = read_u32(&desc[6]);
 }
 
 static void parse_format_type_i(const uint8_t *desc, uac2_as_iface_t *as)
 {
     if (desc[0] < 6) return;  // Format Type I minimum
     as->sub_slot_size = desc[4];
-    if (as->sub_slot_size == 0 || as->sub_slot_size > 4) {
-        ESP_LOGW(TAG, "Invalid sub_slot_size %d, clamping to 4", as->sub_slot_size);
-        as->sub_slot_size = 4;
-    }
     as->bit_resolution = desc[5];
 }
 
 // ── Main parser ─────────────────────────────────────────────────────
 
 /**
- * Drop an AS alt setting that declared more endpoints than were present.
- * usb_host_interface_claim() looks up each declared endpoint with ESP-IDF's
- * descriptor walker, which never advances past a zero-length descriptor, so
- * claiming such an alt setting on a malformed configuration can hang.
+ * Drop the AS alt setting just parsed if it can't be streamed:
+ * - It declared more endpoints than were present. usb_host_interface_claim()
+ *   looks up each declared endpoint with ESP-IDF's descriptor walker, which
+ *   never advances past a zero-length descriptor, so claiming such an alt
+ *   setting on a malformed configuration can hang.
+ * - Its format isn't Type I PCM in 1-4 byte subslots (IEEE float, DSD raw
+ *   data, unsigned PCM8, other format types, a bad bSubslotSize).
+ *   Applications write signed integer PCM in sub_slot_size-byte slots, and
+ *   packet sizes come from sub_slot_size. As in Linux, a bmFormats of 0
+ *   counts as PCM, and the format type is the FORMAT_TYPE descriptor's
+ *   (sub_slot_size stays 0 without a Type I one); AS_GENERAL's bFormatType
+ *   isn't checked.
  */
-static void drop_incomplete_as_alt(uac2_device_info_t *info, const uac2_as_iface_t *as,
-                                   int found, int declared)
+static void drop_unusable_as_alt(uac2_device_info_t *info, const uac2_as_iface_t *as,
+                                 int found, int declared, uint32_t formats)
 {
-    if (!as || found >= declared) {
+    if (!as) {
         return;
     }
-    ESP_LOGW(TAG, "AS iface %d alt %d declares %d endpoints but only %d present, ignoring it",
-             as->interface_num, as->alt_setting, declared, found);
+    if (found < declared) {
+        ESP_LOGW(TAG, "AS iface %d alt %d declares %d endpoints but only %d present, ignoring it",
+                 as->interface_num, as->alt_setting, declared, found);
+    } else if ((formats != 0 && !(formats & UAC2_FORMAT_PCM)) ||
+               as->sub_slot_size < 1 || as->sub_slot_size > 4) {
+        ESP_LOGW(TAG, "AS iface %d alt %d is not PCM in 1-4 byte subslots "
+                 "(bmFormats 0x%08" PRIX32 ", subslot %d), ignoring it",
+                 as->interface_num, as->alt_setting, formats, as->sub_slot_size);
+    } else {
+        return;
+    }
     // as is always the most recently appended entry
     info->num_as_ifaces--;
 }
@@ -347,6 +362,11 @@ bool uac2_parse_config_descriptor(const uint8_t *config_desc, uint16_t total_len
     // Current AS interface being built (when in an AudioStreaming alternate)
     uac2_as_iface_t *current_as = NULL;
     int ep_count_in_current_as = 0;
+    uint32_t current_formats = 0;   // its AS General bmFormats
+    // As in Linux, only an alt's first AS_GENERAL and first FORMAT_TYPE
+    // descriptor count, whatever their length
+    bool current_general_seen = false;
+    bool current_format_seen = false;
     // Config offset of each AS entry's interface descriptor
     int as_offset[UAC2_MAX_AS_INTERFACES] = {0};
 
@@ -374,7 +394,8 @@ bool uac2_parse_config_descriptor(const uint8_t *config_desc, uint16_t total_len
             iad_count = desc[3];
             iad_audio = desc[4] == UAC2_CLASS_AUDIO;
         } else if (type == 0x04) { // INTERFACE descriptor
-            drop_incomplete_as_alt(info, current_as, ep_count_in_current_as, current_num_endpoints);
+            drop_unusable_as_alt(info, current_as, ep_count_in_current_as, current_num_endpoints,
+                                 current_formats);
             current_iface_num = desc[2];
             current_alt_setting = desc[3];
             current_num_endpoints = desc[4];
@@ -385,6 +406,9 @@ bool uac2_parse_config_descriptor(const uint8_t *config_desc, uint16_t total_len
             // Start tracking a new AS interface if it has endpoints
             current_as = NULL;
             ep_count_in_current_as = 0;
+            current_formats = 0;
+            current_general_seen = false;
+            current_format_seen = false;
 
             in_uac2_ac = false;
             if (current_iface_class == UAC2_CLASS_AUDIO &&
@@ -436,10 +460,12 @@ bool uac2_parse_config_descriptor(const uint8_t *config_desc, uint16_t total_len
                     if (in_uac2_ac) parse_ac_entity(desc, info);
                 } else if (current_iface_subclass == UAC2_SUBCLASS_AUDIOSTREAMING && current_as) {
                     uint8_t subtype = desc[2];
-                    if (subtype == UAC2_AS_GENERAL) {
-                        parse_as_general(desc, current_as);
-                    } else if (subtype == UAC2_AS_FORMAT_TYPE && len >= 4) {
-                        if (desc[3] == UAC2_FORMAT_TYPE_I) {
+                    if (subtype == UAC2_AS_GENERAL && !current_general_seen) {
+                        current_general_seen = true;
+                        parse_as_general(desc, current_as, &current_formats);
+                    } else if (subtype == UAC2_AS_FORMAT_TYPE && !current_format_seen) {
+                        current_format_seen = true;
+                        if (len >= 4 && desc[3] == UAC2_FORMAT_TYPE_I) {
                             parse_format_type_i(desc, current_as);
                         }
                     }
@@ -478,7 +504,8 @@ bool uac2_parse_config_descriptor(const uint8_t *config_desc, uint16_t total_len
 
         offset += len;
     }
-    drop_incomplete_as_alt(info, current_as, ep_count_in_current_as, current_num_endpoints);
+    drop_unusable_as_alt(info, current_as, ep_count_in_current_as, current_num_endpoints,
+                         current_formats);
     drop_as_alts_unlike_claim(config_desc, info, as_offset);
 
     return info->is_uac2;
