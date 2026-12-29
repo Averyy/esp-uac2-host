@@ -46,7 +46,7 @@ ref/                            Reference code (read-only, not compiled)
 
 ### Types
 - `uac2_host_device_handle_t` — opaque device handle (pointer to internal `uac2_iface_t`)
-- `uac2_host_driver_config_t` — driver install config: `{ create_background_task, task_priority, stack_size, core_id, callback, callback_arg }`
+- `uac2_host_driver_config_t` — driver install config: `{ create_background_task, task_priority, stack_size, core_id, callback, callback_arg }`; with WiFi running, `task_priority` must be `configMAX_PRIORITIES - 1` (24), or a busy network causes gaps of 3 to 6 ms (component README, known issues)
 - `uac2_host_device_config_t` — device open config: `{ addr, iface_num, buffer_size, buffer_threshold, callback, callback_arg }`; `buffer_size` must hold one packet (else start() tries the next alt, then returns ESP_ERR_INVALID_SIZE) and the threshold must not exceed it
 - `uac2_host_stream_config_t` — stream config: `{ sample_freq, bit_resolution, channels, flags }`; `flags` takes `UAC2_FLAG_STREAM_SUSPEND_AFTER_START` (start() configures the stream and selects its alt but submits nothing; `resume()` begins transfers) and `UAC2_FLAG_STREAM_RESET_DEVICE_BUFFER` (start() and resume() select another alt of the interface just before the stream's own, so a device that keeps its buffer position between streams, such as the miniDSP 2x4 HD, always takes the same time to play; without it some streams sound one packet, 1 ms, later)
 - `uac2_host_driver_event_t` — `UAC2_HOST_DRIVER_EVENT_TX_CONNECTED`, `UAC2_HOST_DRIVER_EVENT_RX_CONNECTED`

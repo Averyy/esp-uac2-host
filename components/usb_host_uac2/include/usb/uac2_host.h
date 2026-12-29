@@ -189,7 +189,8 @@ typedef struct {
                                             refills/drains the ring buffer, and a higher-priority
                                             task that never blocks (e.g. write() with a 0 timeout in
                                             a loop) starves it, stalling the stream and leaving
-                                            close()/uninstall() waiting on it. */
+                                            close()/uninstall() waiting on it. With WiFi running,
+                                            use configMAX_PRIORITIES - 1 (README, known issues). */
     size_t stack_size;                 /**< Stack size of background task (if created) */
     BaseType_t core_id;                /**< Core affinity of background task, or tskNO_AFFINITY */
     uac2_host_driver_event_cb_t callback; /**< Driver event callback. Must not be NULL. */

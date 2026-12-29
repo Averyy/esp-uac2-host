@@ -4,6 +4,12 @@ All notable changes to this component will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Documentation
+
+- With WiFi running, set `task_priority` to 24 (`configMAX_PRIORITIES - 1`). Below that, a busy network can cause gaps of 3 to 6 ms in playback; the README's known issues explain why.
+
 ## [0.3.0] - 2026-12-28
 
 ### Breaking Changes
