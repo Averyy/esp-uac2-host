@@ -46,7 +46,7 @@ extern "C" {
 // ── Version ───────────────────────────────────────────────────────
 
 #define UAC2_HOST_VER_MAJOR  0
-#define UAC2_HOST_VER_MINOR  2
+#define UAC2_HOST_VER_MINOR  3
 #define UAC2_HOST_VER_PATCH  0
 
 // ── Configuration defaults ─────────────────────────────────────────
@@ -102,6 +102,24 @@ extern "C" {
  */
 #define UAC2_FLAG_STREAM_SUSPEND_AFTER_START  (1 << 0)
 
+/**
+ * @brief Flag that makes the device reset its audio buffer at every start.
+ *
+ * Some devices go on in their buffer where the last stream ended, as long as
+ * the format stays the same, and start to play one packet (1 ms) later from
+ * some positions. Set this flag if the delay between
+ * uac2_host_device_get_audio_start_time() and the sound has to be the same
+ * every time: uac2_host_device_start() and uac2_host_device_resume() then
+ * select another alternate setting of the interface just before the stream's
+ * own, and the device starts with an empty buffer. The miniDSP 2x4 HD needs it.
+ *
+ * Costs one control request, and may interrupt a capture stream running on the
+ * same device. If the device refuses the request, the stream starts without the
+ * reset and a warning is logged. Does nothing if the driver can use only one
+ * alternate setting of the interface.
+ */
+#define UAC2_FLAG_STREAM_RESET_DEVICE_BUFFER  (1 << 1)
+
 // ── Types ──────────────────────────────────────────────────────────
 
 typedef struct uac2_interface *uac2_host_device_handle_t;
@@ -142,11 +160,17 @@ typedef void (*uac2_host_driver_event_cb_t)(uint8_t addr, uint8_t iface_num,
 typedef enum {
     UAC2_HOST_DEVICE_EVENT_TX_DONE = 0,     /**< Playback ringbuf needs more data */
     UAC2_HOST_DEVICE_EVENT_RX_DONE,         /**< Capture ringbuf has data ready */
-    UAC2_HOST_DEVICE_EVENT_TRANSFER_ERROR,  /**< Isochronous transfer error */
+    UAC2_HOST_DEVICE_EVENT_TRANSFER_ERROR,  /**< A data transfer failed. Its audio is lost, the
+                                                 stream goes on (see missed_frames) */
     UAC2_HOST_DEVICE_EVENT_DISCONNECTED,    /**< Device disconnected. Caller MUST call
                                                  uac2_host_device_close() from a non-callback
                                                  context to release stream resources. */
-    UAC2_HOST_DEVICE_EVENT_STREAM_ERROR,    /**< Stream dead after max consecutive errors */
+    UAC2_HOST_DEVICE_EVENT_STREAM_ERROR,    /**< The stream has ended:
+                                                 CONFIG_UAC2_MAX_CONSECUTIVE_ERRORS transfers
+                                                 failed in a row, or none has completed for about
+                                                 half a second. Stop it, then start it again; if
+                                                 stop() returns ESP_ERR_TIMEOUT, power-cycle the
+                                                 root port first (see Known issues in the README) */
 } uac2_host_device_event_t;
 
 /**
@@ -193,7 +217,7 @@ typedef struct {
 /** Stream configuration (passed to uac2_host_device_start) */
 typedef struct {
     uint8_t  channels;                 /**< Number of channels (0 = match any) */
-    uint8_t  bit_resolution;           /**< Bits per sample: 16 or 24 (0 = match best) */
+    uint8_t  bit_resolution;           /**< Bits per sample, e.g. 16 or 24 (0 = match best) */
     uint32_t sample_freq;              /**< Sample rate in Hz (e.g. 48000) */
     uint16_t flags;                    /**< Control flags (e.g. UAC2_FLAG_STREAM_SUSPEND_AFTER_START) */
 } uac2_host_stream_config_t;
@@ -273,7 +297,8 @@ typedef struct {
 /** Audio buffered by the driver (from uac2_host_device_get_buffer_status) */
 typedef struct {
     uint32_t ring_bytes;               /**< In the ring buffer: TX written and not yet
-                                            sent, RX received and not yet read */
+                                            sent (whole sample frames), RX received and
+                                            not yet read */
     uint32_t ring_capacity;            /**< Ring buffer size in bytes */
     uint32_t ring_us;                  /**< ring_bytes as duration at the stream's rate */
     uint32_t in_flight_us;             /**< Audio in submitted isochronous URBs, about
@@ -284,6 +309,17 @@ typedef struct {
                                             start-up silence before it is not counted). Wraps. */
     uint32_t dropped_bytes;            /**< RX: received bytes dropped since start()/resume()
                                             because the ring was full. Wraps. */
+    uint32_t missed_frames;            /**< TX and RX: 1 ms USB frames since start()/resume()
+                                            that went without their packet because the ESP32 was
+                                            too busy to send it in time (a flash erase, a long
+                                            critical section), and packets that failed. The audio
+                                            has a gap there, which underrun_bytes doesn't include.
+                                            Frames before the first written (TX) or received (RX)
+                                            audio are not counted. A gap shows up here once
+                                            CONFIG_UAC2_NUM_ISOC_URBS + 1 URBs have completed
+                                            after it (12 ms by default). Can go down again: while
+                                            the driver's event task has to wait for the CPU, late
+                                            news looks like a late packet. Wraps. */
 } uac2_host_buffer_status_t;
 
 // ── Driver lifecycle ───────────────────────────────────────────────
@@ -332,9 +368,10 @@ esp_err_t uac2_host_uninstall(void);
  * @note Only one call may run at a time (USB Host client events support one
  *       caller), and none while the background task is in use.
  *
- * @return ESP_OK on success; ESP_FAIL once uninstall has started (stop
- *         pumping); ESP_ERR_INVALID_STATE if the driver is not installed or
- *         another call is already running
+ * @return ESP_OK if events were handled, ESP_ERR_TIMEOUT if there were none
+ *         within timeout: call again after both. ESP_FAIL once uninstall has
+ *         started (stop pumping); ESP_ERR_INVALID_STATE if the driver is not
+ *         installed or another call is already running
  */
 esp_err_t uac2_host_handle_events(TickType_t timeout);
 
@@ -483,6 +520,12 @@ esp_err_t uac2_host_device_start(uac2_host_device_handle_t dev,
  * default, or one feedback interval if longer) before selecting alt 0. To play
  * everything written, wait for the ring buffer to drain before stopping
  * (ring_bytes from uac2_host_device_get_buffer_status() reaches 0).
+ *
+ * @return ESP_ERR_TIMEOUT if the stream's transfers did not come back within
+ *         about a second (0.1 s after a STREAM_ERROR for that reason): the USB
+ *         controller lost the endpoint's channel (see Known issues in the
+ *         README). Every retry returns the same until the device disconnects,
+ *         which power-cycling the root port causes
  */
 esp_err_t uac2_host_device_stop(uac2_host_device_handle_t dev);
 
@@ -490,6 +533,8 @@ esp_err_t uac2_host_device_stop(uac2_host_device_handle_t dev);
  * Suspend an active stream without freeing resources.
  * Stream transitions from ACTIVE to READY. Like stop(), it waits for the
  * submitted URBs first; their audio is sent, the ring buffer is discarded.
+ *
+ * @return ESP_ERR_TIMEOUT as for stop()
  */
 esp_err_t uac2_host_device_suspend(uac2_host_device_handle_t dev);
 
@@ -507,7 +552,8 @@ esp_err_t uac2_host_device_resume(uac2_host_device_handle_t dev);
  *
  * Returns once the data is queued, not played (see uac2_host_device_stop()).
  * The data is queued whole, so a write larger than the ring buffer returns
- * ESP_ERR_INVALID_SIZE.
+ * ESP_ERR_INVALID_SIZE. It may end inside a sample frame: the driver sends
+ * whole frames only and keeps the rest until the next write completes it.
  *
  * @note This function takes a lightweight runtime reference to the handle.
  *       It returns `ESP_ERR_INVALID_STATE` if the stream is not active or if
@@ -533,15 +579,35 @@ esp_err_t uac2_host_device_read(uac2_host_device_handle_t dev,
  * Get the esp_timer_get_time() timestamp (us since boot) of when start() or
  * resume() submitted the first isochronous URB. Returns 0 if no stream is active.
  *
- * For playback the initial URBs carry silence, so the first written sample
- * goes out about CONFIG_UAC2_NUM_ISOC_URBS * CONFIG_UAC2_NUM_PACKETS_PER_URB ms
- * (9 ms by default) after this time, later if the ring buffer was still
- * empty when they completed. Device output latency is not included.
+ * For playback the USB Host Library sends the first packet 3 to 4 ms later and
+ * the initial URBs carry silence, so the first written sample goes out
+ * CONFIG_UAC2_NUM_ISOC_URBS * CONFIG_UAC2_NUM_PACKETS_PER_URB + 3 to 4 ms
+ * (12 to 13 ms by default) after this time, later if the ring buffer was still
+ * empty when they completed. uac2_host_device_get_audio_start_time() says
+ * exactly when.
  *
  * @note Returns 0 if the handle is closing/closed/disconnected, so read it
  *       while the stream is running; 0 means there is no valid start time.
  */
 int64_t uac2_host_device_get_start_time(uac2_host_device_handle_t dev);
+
+/**
+ * Get the esp_timer_get_time() timestamp (us since boot) of when the packet
+ * with the first audio written since start() or resume() went out on the bus.
+ * Returns 0 until it has, for a capture stream, and if no stream is active.
+ *
+ * For lining playback up with a recording or another clock. It is worked out
+ * from when the transfers complete, so it is there about
+ * CONFIG_UAC2_NUM_PACKETS_PER_URB ms after that packet, and is late by however
+ * long the event task had to wait for the CPU: 10 to 20 us on an ESP32-S3
+ * with little else to do. During the first second it moves to an earlier time
+ * whenever a transfer shows one, so a value read later is more exact. A gap
+ * later in the audio (uac2_host_buffer_status_t.missed_frames) doesn't change
+ * it. The time the device takes to play what it received is not included.
+ *
+ * @note Returns 0 if the handle is closing/closed/disconnected.
+ */
+int64_t uac2_host_device_get_audio_start_time(uac2_host_device_handle_t dev);
 
 /**
  * Get the current feedback value (async playback only).
@@ -557,6 +623,8 @@ uint32_t uac2_host_device_get_feedback(uac2_host_device_handle_t dev);
  * Get the format and endpoints of a started (or suspended) stream: which
  * alternate setting start() chose, and the sample layout the data written or
  * read must use (sub_slot_size bytes per sample, channels interleaved).
+ * Samples are signed integer PCM, little-endian: the driver ignores alternate
+ * settings with other formats (IEEE float, DSD raw data, unsigned PCM8).
  *
  * @return ESP_ERR_INVALID_STATE if the stream is not started
  */

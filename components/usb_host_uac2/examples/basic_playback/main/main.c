@@ -83,6 +83,8 @@ static void device_event_cb(uac2_host_device_handle_t dev,
 
     if (event == UAC2_HOST_DEVICE_EVENT_DISCONNECTED) {
         atomic_store(&app->disconnect_seen, true);
+    } else if (event == UAC2_HOST_DEVICE_EVENT_STREAM_ERROR) {
+        ESP_LOGE(TAG, "The stream has ended (see Known issues in the driver's README)");
     }
 }
 
@@ -130,9 +132,10 @@ static void play_device(app_state_t *app, const connect_event_t *conn)
         err = uac2_host_device_get_stream_info(dev, &info);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "get_stream_info failed: %s", esp_err_to_name(err));
-        } else if (info.sub_slot_size < 2 || info.sub_slot_size > 4 || info.bit_resolution < 16 ||
+        } else if (info.sub_slot_size < 1 || info.sub_slot_size > 4 || info.bit_resolution < 8 ||
                    info.bit_resolution > info.sub_slot_size * 8) {
-            // fill_sine_stereo() writes signed PCM of 16 bits or more (8-bit PCM is unsigned)
+            // fill_sine_stereo() writes signed PCM, the only format the driver
+            // offers, MSB-justified in 1-4 byte slots
             ESP_LOGE(TAG, "Unsupported sample layout: %d-bit samples in %d-byte slots",
                      info.bit_resolution, info.sub_slot_size);
         } else {

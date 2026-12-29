@@ -17,7 +17,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `uac2_host_device_get_feedback()` reports samples per 1 ms at either speed (a High Speed device's per-microframe value times 8). Full Speed values are unchanged.
 - `uac2_host_stream_info_t.ep_max_packet_size` is the data endpoint's packet size in bytes (`wMaxPacketSize` bits 0-10). High-bandwidth endpoints run with one transaction per microframe, as the USB Host Library programs no extra ones.
 - The playback/capture guard (`CONFIG_UAC2_ALLOW_DUPLEX`) applies to the ESP32-S3 only; the P4's High Speed controller has FIFO room for both directions.
+
+## [0.3.0] - 2026-12-28
+
+### Breaking Changes
+
+- **`uac2_host_buffer_status_t` grew** (`missed_frames`). Recompile, and update hand-written bindings such as Rust FFI before calling `get_buffer_status()`.
+
+### Added
+
+- `uac2_host_device_get_audio_start_time()`: when the first written audio went out on the bus, to line playback up with a recording. Adding a fixed time to `uac2_host_device_get_start_time()` instead leaves a random error of up to 1 ms.
+- `UAC2_FLAG_STREAM_RESET_DEVICE_BUFFER` for `start()`: the sound follows the audio start time by the same delay every time. Without it, a miniDSP 2x4 HD plays some streams exactly 1 ms later than others, because it goes on in its buffer where the last stream ended. Measured with a microphone in three runs: with the flag, all 35 plays were exact to 0.02 ms; without it, 11 of 40 were 1 ms late.
+- `uac2_host_buffer_status_t.missed_frames`: 1 ms USB frames since `start()`/`resume()` that went without their packet because the ESP32 was too busy to send it in time, and packets that failed, in playback and capture. Such a gap was only visible as a log line, or not at all: after a delay of about 3 ms or more in the USB interrupt (a flash erase, a long critical section), the USB Host Library's channel waits for its 64-entry descriptor list to come round, and the audio stands still for 64 ms with every packet reported as sent.
+- `STREAM_ERROR` also comes when none of a stream's transfers has completed for about half a second, which is what a lost channel looks like ([esp-usb#627](https://github.com/espressif/esp-usb/issues/627)). Only `write()` timing out told so before.
+
+### Changed
+
+- A device with audio streaming interfaces the driver doesn't use now gets an INFO log line with its VID:PID and the reason: USB Audio Class 1.0 (for example the TE7022 in a Music Hall pa2.2), another audio protocol, or a UAC2 device without a usable streaming interface. It was a debug-level line, so at the default log level a UAC1 device looked like nothing had happened. USB-MIDI-only devices stay at debug level, unless their AudioControl interface is UAC2.
 - The `basic_playback` example writes the sample layout the stream reports, so devices that carry 24-bit audio in 4-byte slots (Focusrite Scarlett 3rd Gen, many XMOS devices) play. It used to stop with "Unsupported sample layout".
+
+### Fixed
+
+- Streaming alt settings that don't carry signed integer PCM (IEEE float, DSD raw data, unsigned PCM8, no Type I format descriptor) are ignored. With no bit depth requested, `start()` takes the highest one, which could be a 32-bit float or DSD alt, and the application's PCM played as noise. A `bmFormats` of 0 still counts as PCM, as in Linux.
+- An alt setting with a `bSubslotSize` of 0 or above 4 is ignored. It used to be treated as 4 bytes per sample, the wrong stride.
+- `uac2_host_device_open()` notices a device unplugged while it was being opened. If the event arrived before the device was in the driver's list, `open()` succeeded with a handle that never reported the disconnect, and the port stayed unusable until that handle was closed.
+- A stream goes on after a failed transfer. The failure halts the endpoint, and the driver resubmitted to it without clearing the halt first, which the USB Host Library refuses: playback or capture ended without a `STREAM_ERROR`, and after a failed feedback transfer playback kept the last rate for good. Now the stream restarts within a few milliseconds, and `STREAM_ERROR` comes after `CONFIG_UAC2_MAX_CONSECUTIVE_ERRORS` failures in a row, as documented.
+- `uac2_host_install()` returns `ESP_ERR_NO_MEM` when its event task can't be created. It returned `ESP_OK`, no device was ever reported, and `uac2_host_uninstall()` waited forever.
+- A `write()` that ends inside a sample frame no longer swaps the channels when the ring buffer then runs dry.
+- `TX_DONE` comes again after a `write()` that timed out. Until a write succeeded, there were no more.
+- URBs are resubmitted before the driver logs a warning or calls the `TX_DONE` and `RX_DONE` callbacks. A warning takes about 3 ms at 115200 baud, a third of the audio the default settings keep queued.
+- `stop()`, `suspend()` and `close()` no longer hang when the ESP32's USB controller loses an endpoint's channel ([esp-usb#627](https://github.com/espressif/esp-usb/issues/627)). They halted the endpoint, which waits forever for a channel that never answers. They now return `ESP_ERR_TIMEOUT` after about a second, and the root port has to be power-cycled (see Known issues in the README).
+
+### Documentation
+
+- `uac2_host_device_get_start_time()`: the first written audio goes out 12 to 13 ms after it with the default settings, not 9 ms. The USB Host Library sends the first packet 3 to 4 ms after it was submitted.
+- Running Espressif's `usb_host_uac` alongside for UAC1 devices: open only UAC1 interfaces from it, and use 1.5.1 or newer. Older versions crash in `uac_host_device_open()` when the application opens one of the UAC2 devices their connect callback reports.
 
 ## [0.2.0] - 2026-10-30
 

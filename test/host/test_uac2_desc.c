@@ -70,6 +70,17 @@ static int ep_offset(const uint8_t *d, int len, int off, int idx)
     return -1;
 }
 
+/** Offset of the first class-specific interface descriptor of subtype after the descriptor at off. */
+static int cs_offset(const uint8_t *d, int len, int off, uint8_t subtype)
+{
+    for (off += d[off]; off < len; off += d[off]) {
+        if (d[off + 1] == 0x24 && d[off + 2] == subtype) {
+            return off;
+        }
+    }
+    return -1;
+}
+
 static void set_total_length(uint8_t *d, uint16_t len)
 {
     d[2] = len & 0xFF;
@@ -237,6 +248,55 @@ static void test_many_alt_settings(void)
     }
 }
 
+static void test_unstreamable_format_dropped(void)
+{
+    // Applications write integer PCM in sub_slot_size-byte slots, so float,
+    // DSD (raw data) and PCM8 alts, or a bSubslotSize outside 1-4, must not be
+    // offered. A bmFormats of 0 counts as PCM, as in Linux.
+    static const struct {
+        const char *name;
+        uint32_t formats;
+        uint8_t subslot;
+        uint8_t second_general; // bLength of a second AS_GENERAL (bmFormats 0) after it, or 0
+        bool kept;
+    } cases[] = {
+        {"IEEE float alt dropped", 0x00000004, 3, 0, false},
+        {"DSD raw-data alt dropped", 0x80000000, 3, 0, false},
+        {"PCM8 alt dropped", 0x00000002, 3, 0, false},
+        {"bSubslotSize 0 dropped", 0x00000001, 0, 0, false},
+        {"bSubslotSize 5 dropped", 0x00000001, 5, 0, false},
+        {"float alt with a truncated second AS_GENERAL dropped", 0x00000004, 3, 3, false},
+        {"float alt with a second, PCM AS_GENERAL dropped (the first counts)", 0x00000004, 3, 16, false},
+        {"bmFormats 0 kept as PCM", 0x00000000, 3, 0, true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t d[REAL_LEN + 16];
+        uint16_t len = REAL_LEN;
+        memcpy(d, REAL, REAL_LEN);
+        int alt = intf_offset(d, REAL_LEN, 1, 1);
+        int general = cs_offset(d, REAL_LEN, alt, 0x01);
+        for (int b = 0; b < 4; b++) {
+            d[general + 6 + b] = (uint8_t)(cases[i].formats >> (8 * b));
+        }
+        uint8_t extra = cases[i].second_general;
+        if (extra) {
+            int at = general + d[general];
+            memmove(d + at + extra, d + at, REAL_LEN - at);
+            memcpy(d + at, d + general, extra);
+            d[at] = extra;
+            memset(d + at + 6, 0, extra >= 10 ? 4 : 0);
+            len += extra;
+            set_total_length(d, len);
+        }
+        d[cs_offset(d, len, alt, 0x02) + 4] = cases[i].subslot;
+        uac2_device_info_t info;
+        CHECK(parse(cases[i].name, d, len, &info));
+        CHECK((find_alt(&info, 1, 1) != NULL) == cases[i].kept);
+        CHECK(find_alt(&info, 1, 2) != NULL);
+        CHECK(find_alt(&info, 2, 1) != NULL);
+    }
+}
+
 /** REAL with extra interfaces appended (wTotalLength and bNumInterfaces updated). */
 static uint8_t *append_function(const uint8_t *extra, uint16_t extra_len, uint8_t extra_ifaces,
                                 uint16_t *out_len)
@@ -398,6 +458,7 @@ int main(void)
     test_duplicate_alt();
     test_duplicate_alt_first_incomplete();
     test_many_alt_settings();
+    test_unstreamable_format_dropped();
     test_trailing_midi_function();
     test_uac1_streaming_interface_ignored();
     test_uac1_only_device_rejected();

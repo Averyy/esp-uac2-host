@@ -18,6 +18,7 @@
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_idf_version.h"
 #include "usb/usb_host.h"
 #include "usb/usb_helpers.h"
@@ -62,6 +63,7 @@ typedef struct {
     uint8_t claimed_alt[MAX_IFACES];
     uint8_t dev_alt[MAX_IFACES];        // alt setting the device runs (last SET_INTERFACE)
     bool halted[32];
+    bool lost[32];              // the controller stopped running this channel
     uint64_t ep_next_frame[32];   // URBs on one endpoint run back to back, as in the HCD (bus slots)
     int ctrl_retire_pending;      // completed control transfers not yet retired (IDF 5.x order)
     int ep_busy[32];              // completions whose callbacks have not returned (usb_host.c
@@ -78,6 +80,7 @@ typedef struct {
     usb_host_client_event_cb_t cb;
     void *arg;
     volatile bool handling;     // inside usb_host_client_handle_events()
+    TaskHandle_t handler;       // the task that is
     SemaphoreHandle_t event_sem;
     QueueHandle_t done_q;
     QueueHandle_t event_q;
@@ -93,6 +96,9 @@ static fake_xfer_t *s_pending;
 static fake_xfer_t *s_all_xfers;
 static uint64_t s_frame;               // 1 ms frames since reset
 static bool s_high_speed;              // device attached at high speed: periodic slots are microframes
+#define FRAME_TIMES 64
+static int64_t s_frame_us[FRAME_TIMES];  // when each of the last frames began
+static uint64_t s_first_audio_frame;     // frame of the first nonzero playback byte (0: none yet)
 static fake_usb_stats_t s_stats;
 
 /** Current periodic slot: the frame at full speed, its first microframe at high speed. */
@@ -107,6 +113,8 @@ static int s_fb_status_count;
 static usb_transfer_status_t s_out_fail_status;
 static int s_out_fail_count;
 static int s_release_busy;
+static bool s_detach_during_open;
+static volatile bool s_dev_gone_delivered;
 static struct {
     bool armed;
     uint8_t entity;
@@ -121,7 +129,9 @@ static uint64_t s_ep0_usable_frame;  // IDF 5.x: EP0 refuses submits until this 
 static int s_ep0_recovery_frames;   // how long that lasts
 static uint8_t s_fail_submit_ep;
 static int s_fail_submit_count;
-static uint8_t s_error_halt_ep;        // next transfer completing here fails with a channel error (0: none)
+static uint8_t s_error_halt_ep;        // the next transfers completing here fail with a channel error
+static int s_error_halt_count;
+static volatile bool s_fail_next_task;
 static uint16_t s_capture_bytes_per_ms = 288;   // capture data rate (default 48 kHz 24-bit stereo)
 static uint8_t s_capture_next;          // next byte of the capture stream's counter pattern
 static int s_alloc_fail_after = -1;     // transfer allocations left before one fails (-1: never)
@@ -136,6 +146,12 @@ static struct {
     uint8_t ch;
     bool get;
 } s_stall;
+
+static struct {
+    bool armed;
+    bool hang;
+    uint8_t alt;
+} s_alt_fault;
 
 // UTF-16 "miniDSP 2x4HD [fake]" string descriptor
 static const uint16_t s_product_str[] = {
@@ -382,6 +398,7 @@ static void complete_iso_locked(fake_xfer_t *fx)
             const uint8_t *data = x->data_buffer + total;
             for (int k = 0; k < p->num_bytes; k++) {
                 uint8_t b = data[k];
+                if (b >= 1 && b <= 6 && b != k % 6 + 1) s_stats.out_misplaced_bytes++;
                 if (b == 0) {
                     if (s_out_prev != 0) s_stats.out_silence_after_data++;
                     continue;
@@ -391,6 +408,11 @@ static void complete_iso_locked(fake_xfer_t *fx)
                 }
                 s_out_prev = b;
                 s_stats.out_nonzero_bytes++;
+                if (!s_first_audio_frame) {
+                    uint64_t slot = fx->due_frame - (uint64_t)(x->num_isoc_packets - 1 - i) * fx->interval;
+                    s_first_audio_frame = s_high_speed ? slot / 8 : slot;
+                    s_stats.first_audio_us = s_frame_us[s_first_audio_frame % FRAME_TIMES];
+                }
             }
             total += p->num_bytes;
             s_stats.out_packets++;
@@ -427,6 +449,27 @@ static void complete_iso_locked(fake_xfer_t *fx)
     complete_locked(fx);
 }
 
+static void fail_xfer_locked(fake_xfer_t *fx, usb_transfer_status_t status)
+{
+    for (int i = 0; i < fx->xfer.num_isoc_packets; i++) {
+        fx->xfer.isoc_packet_desc[i].status = status;
+        fx->xfer.isoc_packet_desc[i].actual_num_bytes = 0;
+    }
+    fx->xfer.actual_num_bytes = 0;
+    fx->xfer.status = status;
+    complete_locked(fx);
+}
+
+static void cancel_pending_locked(uint8_t ep_addr)
+{
+    fake_xfer_t *fx = s_pending;
+    while (fx) {
+        fake_xfer_t *next = fx->next;
+        if (fx->xfer.bEndpointAddress == ep_addr) fail_xfer_locked(fx, USB_TRANSFER_STATUS_CANCELED);
+        fx = next;
+    }
+}
+
 static void bus_task(void *arg)
 {
     (void)arg;
@@ -435,6 +478,13 @@ static void bus_task(void *arg)
         vTaskDelayUntil(&last, 1);
         lock();
         s_frame++;
+        int64_t frame_us = esp_timer_get_time();
+        s_frame_us[s_frame % FRAME_TIMES] = frame_us;
+        if (s_first_audio_frame) {
+            // A tick that ran late says nothing about the frames before it
+            int64_t first_us = frame_us - (int64_t)(s_frame - s_first_audio_frame) * 1000;
+            if (first_us < s_stats.first_audio_us) s_stats.first_audio_us = first_us;
+        }
         if (s_dev && s_dev->ctrl_retire_pending) {
             s_dev->ctrl_in_flight -= s_dev->ctrl_retire_pending;
             s_dev->ctrl_retire_pending = 0;
@@ -443,20 +493,16 @@ static void bus_task(void *arg)
         while (fx) {
             fake_xfer_t *next = fx->next;
             bool halted = s_dev && s_dev->halted[ep_index(fx->xfer.bEndpointAddress)];
-            if (!fx->hung && fx->xfer.bEndpointAddress != 0 && !halted &&
-                fx->due_frame <= bus_slot_locked()) {
-                if (s_error_halt_ep && fx->xfer.bEndpointAddress == s_error_halt_ep) {
-                    // hcd_dwc.c's ERROR branch: this URB fails, the pipe halts and
-                    // the URBs queued behind it stay pending until a flush
-                    s_error_halt_ep = 0;
-                    s_dev->halted[ep_index(fx->xfer.bEndpointAddress)] = true;
-                    for (int i = 0; i < fx->xfer.num_isoc_packets; i++) {
-                        fx->xfer.isoc_packet_desc[i].status = USB_TRANSFER_STATUS_ERROR;
-                        fx->xfer.isoc_packet_desc[i].actual_num_bytes = 0;
-                    }
-                    fx->xfer.actual_num_bytes = 0;
-                    fx->xfer.status = USB_TRANSFER_STATUS_ERROR;
-                    complete_locked(fx);
+            bool lost = s_dev && s_dev->lost[ep_index(fx->xfer.bEndpointAddress)];
+            if (!fx->hung && fx->xfer.bEndpointAddress != 0 && !halted && !lost && fx->due_frame <= bus_slot_locked()) {
+                if (s_error_halt_count > 0 && fx->xfer.bEndpointAddress == s_error_halt_ep) {
+                    // hcd_dwc.c's ERROR branch: this URB fails and the pipe halts;
+                    // usb_host.c then flushes the URBs queued behind it
+                    s_error_halt_count--;
+                    s_dev->halted[ep_index(s_error_halt_ep)] = true;
+                    fail_xfer_locked(fx, USB_TRANSFER_STATUS_ERROR);
+                    cancel_pending_locked(s_error_halt_ep);
+                    next = s_pending;
                 } else {
                     complete_iso_locked(fx);
                 }
@@ -483,6 +529,7 @@ void fake_usb_reset(void)
     if (s_client) {
         ESP_LOGE(TAG, "reset with a client still registered");
     }
+    fake_timer_set_frame_excess(FAKE_FRAME_EXCESS_PPM);
     while (s_pending) {
         pending_remove(s_pending);
     }
@@ -501,10 +548,13 @@ void fake_usb_reset(void)
     s_fb_status_count = 0;
     s_out_fail_count = 0;
     s_release_busy = 0;
+    s_detach_during_open = false;
     s_hang.armed = false;
+    s_alt_fault.armed = false;
     s_max_iso_out_mps = 0;
     s_fail_submit_count = 0;
-    s_error_halt_ep = 0;
+    s_error_halt_count = 0;
+    s_fail_next_task = false;
     s_ep0_usable_frame = 0;
     s_ep0_recovery_frames = 2;
     memcpy(s_device_desc, minidsp_2x4hd_device_desc, sizeof(s_device_desc));
@@ -514,6 +564,7 @@ void fake_usb_reset(void)
     s_stall.armed = false;
     s_alloc_fail_after = -1;
     s_out_prev = 0;
+    s_first_audio_frame = 0;
     s_clock_rates[0] = 44100;
     s_clock_rates[1] = 48000;
     s_clock_rate_count = 2;
@@ -578,6 +629,8 @@ void fake_usb_detach(void)
     unlock();
 }
 
+void fake_usb_detach_during_open(void) { lock(); s_detach_during_open = true; unlock(); }
+
 void fake_usb_set_feedback_q16(uint32_t q16) { lock(); s_feedback_q16 = q16; unlock(); }
 
 void fake_usb_set_high_speed(bool high_speed)
@@ -623,6 +676,15 @@ void fake_usb_set_ep0_mps(uint8_t mps) { lock(); s_device_desc[7] = mps; unlock(
 
 void fake_usb_set_ep0_recovery_frames(int frames) { lock(); s_ep0_recovery_frames = frames; unlock(); }
 
+void fake_usb_fail_next_alt(uint8_t alt_setting, bool hang)
+{
+    lock();
+    s_alt_fault.armed = true;
+    s_alt_fault.hang = hang;
+    s_alt_fault.alt = alt_setting;
+    unlock();
+}
+
 void fake_usb_stall_ctrl_clear(void) { lock(); s_stall.armed = false; unlock(); }
 
 void fake_usb_fail_submits(uint8_t ep_addr, int count)
@@ -633,7 +695,28 @@ void fake_usb_fail_submits(uint8_t ep_addr, int count)
     unlock();
 }
 
-void fake_usb_error_halt_endpoint(uint8_t ep_addr) { lock(); s_error_halt_ep = ep_addr; unlock(); }
+void fake_usb_error_halt_endpoint(uint8_t ep_addr, int count)
+{
+    lock();
+    s_error_halt_ep = ep_addr;
+    s_error_halt_count = count;
+    unlock();
+}
+
+void fake_usb_fail_next_task(void) { s_fail_next_task = true; }
+
+// What the driver's xTaskCreatePinnedToCore() calls (see CMakeLists.txt)
+BaseType_t fake_usb_task_create(TaskFunction_t code, const char *name, const uint32_t stack, void *arg,
+                                UBaseType_t priority, TaskHandle_t *task, const BaseType_t core)
+{
+    if (s_fail_next_task) {
+        s_fail_next_task = false;
+        return errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY;
+    }
+    return xTaskCreatePinnedToCore(code, name, stack, arg, priority, task, core);
+}
+
+void fake_usb_lose_channel(uint8_t ep_addr) { lock(); s_dev->lost[ep_index(ep_addr)] = true; unlock(); }
 
 void fake_usb_set_volume_range(int16_t min, int16_t max, int16_t res)
 {
@@ -871,7 +954,11 @@ void fake_usb_clear_out_stats(void)
     s_stats.out_nonzero_bytes = 0;
     s_stats.out_pattern_breaks = 0;
     s_stats.out_silence_after_data = 0;
+    s_stats.out_misplaced_bytes = 0;
     s_out_prev = 0;
+    s_stats.first_audio_us = 0;
+    s_stats.out_empty_frames = 0;
+    s_first_audio_frame = 0;
     unlock();
 }
 
@@ -905,7 +992,12 @@ static int handle_ctrl_locked(const usb_setup_packet_t *setup, uint8_t *data)
     bool get = setup->bmRequestType & 0x80;
     // Standard SET_INTERFACE
     if (setup->bmRequestType == 0x01 && setup->bRequest == 0x0B) {
+        if (s_alt_fault.armed && setup->wValue == s_alt_fault.alt) {
+            s_alt_fault.armed = false;
+            return -1;
+        }
         s_stats.set_interface_calls++;
+        s_stats.alts_selected = (s_stats.alts_selected << 4) | (setup->wValue & 0xF);
         if ((setup->wIndex & 0xFF) < MAX_IFACES) s_dev->dev_alt[setup->wIndex & 0xFF] = setup->wValue;
         if (setup->wValue == 0 && iface_busy_locked(setup->wIndex & 0xFF)) {
             ESP_LOGE(TAG, "SET_INTERFACE(%d, 0) with its transfers in flight", setup->wIndex & 0xFF);
@@ -1118,6 +1210,7 @@ esp_err_t usb_host_client_handle_events(usb_host_client_handle_t client_hdl, Tic
     fake_client_t *c = (fake_client_t *)client_hdl;
     lock();
     c->handling = true;
+    c->handler = xTaskGetCurrentTaskHandle();
     unlock();
     // As in the real library: ESP_ERR_TIMEOUT only if a blocking wait saw nothing
     esp_err_t ret = timeout_ticks == 0 ? ESP_OK : ESP_ERR_TIMEOUT;
@@ -1156,6 +1249,7 @@ esp_err_t usb_host_client_handle_events(usb_host_client_handle_t client_hdl, Tic
         usb_host_client_event_msg_t msg;
         while (xQueueReceive(c->event_q, &msg, 0) == pdTRUE) {
             c->cb(&msg, c->arg);
+            if (msg.event == USB_HOST_CLIENT_EVENT_DEV_GONE) s_dev_gone_delivered = true;
         }
         ret = ESP_OK;
         timeout_ticks = 0;
@@ -1206,8 +1300,16 @@ esp_err_t usb_host_device_open(usb_host_client_handle_t client_hdl, uint8_t dev_
         return ESP_ERR_INVALID_STATE;   // a client cannot open a device twice
     }
     s_dev->open_count++;
+    s_stats.device_opens++;
     *dev_hdl_ret = (usb_device_handle_t)s_dev;
+    bool detach = s_detach_during_open;
+    s_detach_during_open = false;
+    if (detach) s_dev_gone_delivered = false;
     unlock();
+    if (detach) {
+        fake_usb_detach();
+        for (int i = 0; i < 1000 && !s_dev_gone_delivered; i++) vTaskDelay(1);
+    }
     return ESP_OK;
 }
 
@@ -1390,16 +1492,7 @@ esp_err_t usb_host_endpoint_flush(usb_device_handle_t dev_hdl, uint8_t bEndpoint
         unlock();
         return ESP_ERR_INVALID_STATE;    // the HCD only flushes a halted pipe
     }
-    fake_xfer_t *fx = s_pending;
-    while (fx) {
-        fake_xfer_t *next = fx->next;
-        if (fx->xfer.bEndpointAddress == bEndpointAddress) {
-            fx->xfer.status = USB_TRANSFER_STATUS_CANCELED;
-            fx->xfer.actual_num_bytes = 0;
-            complete_locked(fx);
-        }
-        fx = next;
-    }
+    cancel_pending_locked(bEndpointAddress);
     unlock();
     return ESP_OK;
 }
@@ -1410,6 +1503,9 @@ esp_err_t usb_host_endpoint_clear(usb_device_handle_t dev_hdl, uint8_t bEndpoint
     lock();
     fake_dev_t *d = check_dev_locked(dev_hdl);
     esp_err_t ret = ESP_OK;
+    if (s_client && s_client->handling && s_client->handler == xTaskGetCurrentTaskHandle()) {
+        s_stats.clear_in_callback++;
+    }
     if (!d) {
         ret = ESP_ERR_INVALID_ARG;
     } else if (!claimed_ep_locked(bEndpointAddress)) {
@@ -1554,11 +1650,16 @@ esp_err_t usb_host_transfer_submit(usb_transfer_t *transfer)
         fx->is_out_data = !(ep->bEndpointAddress & 0x80);
         fx->hung = false;
         fx->interval = (uint16_t)interval;
+        // As hcd_dwc.c _buffer_fill(): behind the last queued packet, or 4 frames
+        // from now if that one has gone out. A transfer completes with its last packet.
         uint64_t *next = &d->ep_next_frame[ep_index(ep->bEndpointAddress)];
         uint64_t now = bus_slot_locked();
-        uint64_t start = *next > now ? *next : now;
-        fx->due_frame = start + (uint64_t)transfer->num_isoc_packets * interval;
-        *next = fx->due_frame;
+        uint64_t start = *next > now + 1 ? *next : now + 4;
+        fx->due_frame = start + (uint64_t)(transfer->num_isoc_packets - 1) * interval;
+        if (fx->is_out_data && s_first_audio_frame && start > *next) {
+            s_stats.out_empty_frames += (uint32_t)(start - *next);
+        }
+        *next = fx->due_frame + interval;
         fx->in_flight = true;
         pending_append(fx);
         int n = claimed_iface_of_ep_locked(ep->bEndpointAddress);
@@ -1624,6 +1725,10 @@ esp_err_t usb_host_transfer_submit_control(usb_host_client_handle_t client_hdl, 
         (s_hang.request == 0 || setup.bRequest == s_hang.request)) {
         s_hang.armed = false;
         fx->hung = true;         // answered by fake_usb_release_hung_ctrl() or detach
+    } else if (s_alt_fault.armed && s_alt_fault.hang && setup.bmRequestType == 0x01 &&
+               setup.bRequest == 0x0B && setup.wValue == s_alt_fault.alt) {
+        s_alt_fault.armed = false;
+        fx->hung = true;
     } else {
         answer_ctrl_locked(fx);
     }

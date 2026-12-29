@@ -29,7 +29,8 @@ The following steps outline the typical API call pattern of the UAC2 Class Drive
 07. To write playback data or read captured data (blocking, through a ring buffer):
     - `uac2_host_device_write()`
     - `uac2_host_device_read()`
-    - `uac2_host_device_get_buffer_status()` reports queued and in-flight audio
+    - `uac2_host_device_get_buffer_status()` reports queued and in-flight audio, and audio lost on the way (`underrun_bytes`, `dropped_bytes`, `missed_frames`)
+    - `uac2_host_device_get_audio_start_time()` tells when the first written audio went out, to line it up with a recording (start with `UAC2_FLAG_STREAM_RESET_DEVICE_BUFFER` if the device doesn't always take the same time to play it)
 08. To suspend/resume streaming:
     - `uac2_host_device_suspend()`
     - `uac2_host_device_resume()`
@@ -39,8 +40,8 @@ The following steps outline the typical API call pattern of the UAC2 Class Drive
 10. After an interface is opened, the device event callback is called with the following events:
     - `UAC2_HOST_DEVICE_EVENT_TX_DONE`
     - `UAC2_HOST_DEVICE_EVENT_RX_DONE`
-    - `UAC2_HOST_DEVICE_EVENT_TRANSFER_ERROR`
-    - `UAC2_HOST_DEVICE_EVENT_STREAM_ERROR`
+    - `UAC2_HOST_DEVICE_EVENT_TRANSFER_ERROR`: a transfer's audio was lost, the stream goes on
+    - `UAC2_HOST_DEVICE_EVENT_STREAM_ERROR`: the stream has ended; stop it, then start it again (see Known issues if stopping fails)
     - `UAC2_HOST_DEVICE_EVENT_DISCONNECTED`
 11. When `UAC2_HOST_DEVICE_EVENT_DISCONNECTED` is called, close the interface via `uac2_host_device_close()` (retry if it returns an error)
 12. The UAC2 driver can be uninstalled via `uac2_host_uninstall()`
@@ -182,7 +183,7 @@ void app_main(void)
 ## Installation
 
 ```sh
-idf.py add-dependency "averyy/usb_host_uac2^0.2.0"
+idf.py add-dependency "averyy/usb_host_uac2^0.3.0"
 ```
 
 To track unreleased changes, depend on the repository instead:
@@ -200,18 +201,20 @@ dependencies:
 
 ## Supported Devices
 
-- UAC 2.0 devices with a single clock domain, on ESP32-S3 at Full Speed. ESP-IDF 5.4 or newer (tested on 5.4.0, 6.0.3 and 6.1).
+- UAC 2.0 devices with a single clock domain, on ESP32-S3 at Full Speed. ESP-IDF 5.4 or newer (tested on 5.4.0 and 6.0.3, version 0.2.0 also on 6.1).
 - ESP32-P4 at High Speed (and Full Speed devices on its High Speed port), experimental: built and run with ESP-IDF 6.1 and tested against simulated High Speed devices (the miniDSP's descriptors resized for High Speed, and a Focusrite Scarlett Solo 3rd Gen's: synchronous endpoints without feedback, 44.1 to 192 kHz), not yet with real audio hardware. Use an ESP-IDF release that supports your chip revision: 6.1 was used with a v3.2 chip, and 5.4.0 only knows revisions before v3. The driver runs on the High Speed controller the USB Host Library selects by default.
 - Tested with a miniDSP 2x4 HD (XMOS). Reports from other devices are welcome, working or not: [open an issue](https://github.com/Averyy/esp-uac2-host/issues) with the device's VID:PID, your ESP-IDF version and the driver's log.
-- UAC 1.0 devices: use Espressif's [`usb_host_uac`](https://components.espressif.com/components/espressif/usb_host_uac) alongside this driver. Its connect callback also reports UAC2 interfaces, so open only UAC1 devices from it.
+- UAC 1.0 devices: use Espressif's [`usb_host_uac`](https://components.espressif.com/components/espressif/usb_host_uac) 1.5.1 or newer alongside this driver. Its connect callback also reports UAC2 interfaces, so open only UAC1 interfaces from it: check the streaming interface's `bInterfaceProtocol` (0 is UAC1, 0x20 is UAC2). A VID/PID list isn't enough for a device that has both kinds. It checks only the device's first AudioControl interface: when that one is UAC2, 1.5.1 refuses every interface of the device (`ESP_ERR_NOT_SUPPORTED`), UAC1 ones included, and 1.5.0 and older crash in `uac_host_device_open()`'s cleanup ([esp-usb#650](https://github.com/espressif/esp-usb/issues/650)). This driver logs each UAC1 device it ignores at INFO level.
 
 ## Known issues
 
 - On the ESP32-S3, playback and capture at the same time needs `CONFIG_UAC2_ALLOW_DUPLEX` plus a custom FIFO split; without it the driver refuses a stream while one in the other direction runs (ESP-IDF's FIFO presets leave 128 bytes for incoming packets). The split lowers the largest playback packet from 600 to 360 bytes. The ESP32-P4's High Speed controller runs both with the presets.
 - A miniDSP 2x4 HD sometimes goes silent when the ESP32 is hardware-reset (reset pin, flashing) mid-stream with VBUS up: it keeps accepting USB audio but outputs nothing until it's power-cycled or rebooted with its own HID reboot command. The host can't detect this, and 0.1.3 does it too. In controlled tests, 2 of 8 such resets did it. Software restarts (`esp_restart()`), resets with no stream running and unplugging the cable didn't trigger it.
+- The ESP32-S3's USB controller can lose an isochronous or interrupt endpoint for good: when ESP-IDF starts a transfer just as a 1 ms USB frame ends, the transfer sometimes never runs and never reports an error ([esp-usb#627](https://github.com/espressif/esp-usb/issues/627)). On a 2x4 HD this hit about one in 2,000 transfers started within 2 µs of the frame's end, and roughly one in 250,000 at ordinary timing. It affects every USB class driver. For audio it means playback stops: the driver reports `UAC2_HOST_DEVICE_EVENT_STREAM_ERROR` after about half a second, and `uac2_host_device_stop()` and `uac2_host_device_close()` return `ESP_ERR_TIMEOUT`. If only the feedback endpoint is lost, playback goes on at the last rate the device reported, and `stop()` returns `ESP_ERR_TIMEOUT` afterwards. To recover, power-cycle the port with `usb_host_lib_set_root_port_power(false)`, wait for the disconnect, close the interface, and switch the port on again. An application can avoid the fault by delaying such starts until the frame boundary has passed; [minidsp-open](https://github.com/Averyy/minidsp-open/blob/main/docs/bug-usb-hid-write-stall.md) does it with a linker `--wrap` around `usb_dwc_hal_chan_activate()`.
+- A stream has a gap when the USB interrupt is more than about 0.7 ms late to start the next URB: held up by a flash write, a long critical section or `uxTaskGetSystemState()` with many tasks. When all of that URB's frames have passed (after about 3 ms with the default 3 packets per URB), the USB Host Library waits for its 64-entry descriptor list to come round, and the audio stands still for 64 ms with no error. `uac2_host_buffer_status_t.missed_frames` counts both. Keep flash writes and erases away from running streams. If you can't, raise `CONFIG_UAC2_NUM_PACKETS_PER_URB`: with 8, the interrupt has a deadline every 8 ms instead of every 3, and only a delay of about 8 ms or more costs the 64 ms. `CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM` (`espressif/usb` 1.7.0 or newer) makes the interrupt itself faster, but it still has to wait for a flash write to finish.
 - `uac2_host_device_set_sample_rate()` returns `ESP_ERR_INVALID_STATE` while any stream on the device is started or suspended (the clock is shared; `uac2_host_device_start()` applies the stream's rate).
 - 44.1 kHz on an asynchronous playback endpoint needs its feedback endpoint; implicit feedback isn't supported.
-- Full-speed audio data endpoints must use `bInterval = 1`; high-speed ones `bInterval` 1 to 6 (a packet every 125 us to 4 ms). Only a device's first 8 streaming alt settings are used.
+- Full-speed audio data endpoints must use `bInterval = 1`; high-speed ones `bInterval` 1 to 6 (a packet every 125 us to 4 ms). Only a device's first 8 PCM streaming alt settings are used.
 - High-bandwidth endpoints (more than one transaction per microframe, `wMaxPacketSize` bits 11-12) run with one transaction: the USB Host Library doesn't program the extra ones, so an alt setting that needs more than one packet's `wMaxPacketSize` per microframe is skipped. One transaction carries up to 1024 bytes per 125 us, enough for 192 kHz 8-channel 32-bit playback; with the PERIODIC_OUT bias the P4's FIFO takes isochronous IN packets up to 516 bytes.
 - With `create_background_task = false`, keep calling `uac2_host_handle_events()` while the driver is in use.
 - High Speed (ESP32-P4): `espressif/usb` 1.6.1 runs the USB Host interrupt handler from flash. It has one 125 us microframe to re-arm a periodic channel for the next transfer, sometimes misses, and that transfer's first isochronous packet is lost ([esp-usb#654](https://github.com/espressif/esp-usb/issues/654)). You hear a tick, and the driver warns about skipped packets. Releases after 1.6.1 add `CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM`; until then, add a linker fragment to your main component (`LDFRAGMENTS` in `idf_component_register()`) that moves the host controller driver and its HAL to IRAM, as the repository's test harness does in `main/hcd_iram.lf`:

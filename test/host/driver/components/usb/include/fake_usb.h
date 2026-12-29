@@ -25,13 +25,19 @@ typedef struct {
                                           // writers' 1..255 counter (lost, repeated, corrupted)
     uint64_t out_silence_after_data;      // zero (padding) bytes after the first nonzero byte:
                                           // silence inserted while a writer keeps the ring full
+    uint32_t out_misplaced_bytes;         // playback bytes 1 to 6 that are not the 1st to 6th of
+                                          // their packet's 6-byte frames (for tests writing 1..6)
     int first_out_count;
+    int64_t first_audio_us;               // esp_timer time of the frame with the first nonzero
+                                          // playback byte
+    uint32_t out_empty_frames;            // frames after it that went without a playback packet
     // Control requests
     uint32_t ctrl_requests;
     uint32_t set_rate_calls;
     uint32_t last_set_rate;
     uint32_t set_rate_while_streaming;    // SET CUR sample rate with OUT URBs in flight
     uint32_t set_interface_calls;
+    uint32_t alts_selected;               // the last 8 of them: one hex digit each, newest last
     uint32_t alt_enabled_without_rate;    // SET_INTERFACE(alt != 0) with no sample-rate SET since
                                           // the previous one (the clock must be set first)
     // Contract violations by the driver (each one is a test failure)
@@ -52,11 +58,16 @@ typedef struct {
                                           // error during the wait never wakes it (stop() would hang)
     uint32_t alt0_with_urbs_in_flight;    // SET_INTERFACE(alt 0) while the interface's transfers
                                           // were still with the host
+    uint32_t clear_in_callback;           // usb_host_endpoint_clear() from a transfer callback: if
+                                          // the next transfer fails before the library has handled
+                                          // the first error, its flush finds the pipe running and
+                                          // aborts (usb_host.c _handle_pending_ep())
     uint32_t submit_on_inactive_alt;      // isochronous transfer submitted while the device runs
                                           // another alt of that interface (alt 0 after a teardown)
     // Resources
     int transfers_allocated;
     int device_open_count;
+    uint32_t device_opens;                // successful usb_host_device_open() calls
     int interfaces_claimed;
     bool device_freed;                    // gone and fully closed (ALL_FREE)
     bool client_registered;
@@ -64,6 +75,10 @@ typedef struct {
 
 /** Forget all state. Call before each test, with no client registered. */
 void fake_usb_reset(void);
+
+/** By how much a frame is longer than 1 ms of esp_timer time (reset by fake_usb_reset()). */
+#define FAKE_FRAME_EXCESS_PPM 21
+void fake_timer_set_frame_excess(unsigned ppm);
 
 /**
  * Attach a device with this configuration descriptor (NULL: the captured
@@ -79,6 +94,12 @@ void fake_usb_attach(const uint8_t *config_desc, uint16_t len);
 
 /** Unplug: pending transfers complete with NO_DEVICE, clients holding it get DEV_GONE. */
 void fake_usb_detach(void);
+
+/**
+ * The next usb_host_device_open() succeeds, then the device is unplugged and
+ * DEV_GONE delivered before it returns. Not for an open from the event task.
+ */
+void fake_usb_detach_during_open(void);
 
 /** Feedback reported on the feedback endpoint, 16.16 samples/frame (default 48.0). */
 void fake_usb_set_feedback_q16(uint32_t q16);
@@ -115,6 +136,9 @@ void fake_usb_hang_ctrl(uint8_t entity, uint8_t control_selector, bool get);
 /** fake_usb_hang_ctrl() for one bRequest only (0x01 CUR, 0x02 RANGE). */
 void fake_usb_hang_ctrl_request(uint8_t entity, uint8_t control_selector, uint8_t request, bool get);
 
+/** STALL the next SET_INTERFACE of this alt setting, or leave it unanswered. */
+void fake_usb_fail_next_alt(uint8_t alt_setting, bool hang);
+
 /** Answer the hung control request now (a late reply). Returns false if none. */
 bool fake_usb_release_hung_ctrl(void);
 
@@ -142,11 +166,21 @@ void fake_usb_set_ep0_recovery_frames(int frames);
 void fake_usb_fail_submits(uint8_t ep_addr, int count);
 
 /**
- * The next transfer completing on ep_addr fails with a channel error, as in
- * hcd_dwc.c: URB status ERROR, the pipe halts, and the transfers queued
- * behind it stay pending (submits are refused) until the pipe is flushed.
+ * The next count transfers completing on ep_addr fail with a channel error,
+ * as in hcd_dwc.c and usb_host.c: URB status ERROR, the pipe halts and refuses
+ * submits, and the transfers queued behind it come back CANCELED.
  */
-void fake_usb_error_halt_endpoint(uint8_t ep_addr);
+void fake_usb_error_halt_endpoint(uint8_t ep_addr, int count);
+
+/** The driver's next xTaskCreatePinnedToCore() fails for lack of memory. */
+void fake_usb_fail_next_task(void);
+
+/**
+ * The controller stops running ep_addr's channel, as in espressif/esp-usb#627:
+ * its transfers neither complete nor fail until the device is detached, and
+ * the real library would wait forever for a halt.
+ */
+void fake_usb_lose_channel(uint8_t ep_addr);
 
 /** The single volume range feature units report, 1/256 dB (default -90..0 dB in 1 dB steps). */
 void fake_usb_set_volume_range(int16_t min, int16_t max, int16_t res);
