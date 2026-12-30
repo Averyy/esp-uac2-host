@@ -1,225 +1,494 @@
 # esp-uac2-host
 
-USB Audio Class 2.0 host driver for ESP32-S3. ESP-IDF component written in C. MIT license.
+> USB Audio Class 2.0 (UAC2) host driver for the ESP32-S3: the ESP-IDF component `averyy/usb_host_uac2`, written in C. It plays audio to and records audio from USB DACs, audio interfaces and miniDSP processors. Version 0.3.0, released 2026-12-28.
 
-## What This Is
+This file is the API reference for 0.3.0 and describes the driver's internals. For a complete playback program, start with the component README.
 
-A UAC2 host driver that runs on ESP32-S3. It enables the ESP32 to stream audio to/from single-clock USB Audio Class 2.0 devices (DACs, audio interfaces, miniDSP hardware). The primary use case is playing measurement sweeps through a miniDSP 2x4 HD for automated subwoofer optimization.
+- [Component README](components/usb_host_uac2/README.md): tested hardware, install, example program, buffers, recovery, priorities, options, upgrading from 0.2.0, limits, known issues
+- [uac2_host.h](components/usb_host_uac2/include/usb/uac2_host.h) and [uac2_desc.h](components/usb_host_uac2/include/usb/uac2_desc.h): public headers
+- [CHANGELOG](components/usb_host_uac2/CHANGELOG.md): changes per version
+- [README](README.md): repository layout, building, tests, simulators
+- [PROGRESS](PROGRESS.md): test results, open work, known faults
+- [PROJECT](PROJECT.md): design goals, how UAC2 differs from UAC1, the clock requests
+- [Research notes](docs/ref-research.md): other UAC2 host implementations, the miniDSP 2x4 HD at Full Speed, USB bandwidth and reference code (April 2026)
 
-v0.3.0 (2026-12-28), on the ESP Component Registry as `averyy/usb_host_uac2` (folder `components/usb_host_uac2`): verified on a miniDSP 2x4 HD under ESP-IDF 5.4.0 and 6.0.3 (full harness with every tone audible on a measurement mic, hot-unplug, duplex, a downstream app's sweeps; 0.2.0 also under 6.1). An ESP32 hardware reset mid-stream sometimes leaves the miniDSP silent until it reboots (intermittent, undetectable from the host). Duplex (ESP-IDF 5.5+/6.x FIFO split) verified on the 2x4 HD. Single-clock UAC2 devices; builds clean with `-Werror -Wextra`.
+## Setup
 
-Install: `idf.py add-dependency "averyy/usb_host_uac2^0.3.0"` (or a `git:` dependency on this repo with `path: components/usb_host_uac2`).
-
-## Architecture
+- Chip: ESP32-S3, Full Speed USB. ESP-IDF 5.4 or newer. On ESP-IDF 6.x the manifest adds `espressif/usb` 1.6.0 or newer.
+- Install: `idf.py add-dependency "averyy/usb_host_uac2^0.3.0"`. Include `usb/uac2_host.h`, which includes `usb/usb_host.h` and `usb/uac2_desc.h`.
+- `sdkconfig.defaults` for playback:
 
 ```
-components/usb_host_uac2/       ESP-IDF component (the driver)
-  include/usb/uac2_host.h      Public API: install/uninstall, driver/device callbacks, open/close, stream, clock, volume
-  include/usb/uac2_desc.h      UAC2 descriptor structs (clock source, terminals, feature unit, AS, format type)
-  uac2_host.c                  Driver implementation
-  uac2_desc.c                  Descriptor parser (~640 lines)
-  uac2_tx_sizing.h             Playback packet sizing (feedback 16.16 path, exact nominal path), private, host-tested
-  CMakeLists.txt               Component build file (REQUIRES usb, PRIV_REQUIRES esp_ringbuf)
-  Kconfig                      Tunable parameters (URB count, timeout, max size, error limit, duplex, unadvertised rates, stop on restart)
-  idf_component.yml            Component registry manifest
-
-main/                           Test application
-  main.c                        12 numbered automated tests plus live suspend/resume, duplex-guard (duplex streaming with sdkconfig.duplex.defaults), sample-rate-guard and driver-reinstall checks (control-timeout check on [sim ep0-hang]). Kconfig: CONFIG_UAC2_TEST12_DURATION_SEC, CONFIG_UAC2_TEST_TONES_SUBWOOFER (30-110 Hz), CONFIG_UAC2_DUPLEX_TEST_SEC (default 30), CONFIG_UAC2_TEST_RESTART_SEC (esp_restart() mid-Test 12, default 0 = off)
-  tone_gen.c/h                  Sine wave generator for test audio
-
-simulators/simple/              Minimal UAC2 device simulator (TinyUSB on ESP32-S3)
-simulators/minidsp-2x4hd/      Full miniDSP 2x4 HD simulator
-                                UAC2 audio (playback, feedback) + HID (20 commands, EEPROM, DSP state, fault injection)
-                                Optional test builds with profile markers: no-feedback (adaptive endpoints; 44.1 kHz must play), playback-channel-only FU, ep0-hang (control timeout), fb-drift (feedback +2 Hz)
-
-test/host/                      Host-side tests: descriptor parser + packet sizing (run.sh), parser fuzzer (fuzz.sh)
-test/host/driver/               The driver on the ESP-IDF Linux target against a fake USB Host Library (66 Unity tests)
-
-ref/                            Reference code (read-only, not compiled)
-  espressif-uac1/               Espressif's UAC1 host driver, source as of v1.4.0 (architecture reference)
-  usbx-uac2/                    USBX UAC2 descriptor structs (protocol reference)
-  cherryusb-uac2/               CherryUSB UAC2 structs (protocol reference)
-  minidsp_2x4hd_descriptors.h   Captured descriptor bytes from real miniDSP hardware
+CONFIG_USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT=y
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=1024
 ```
 
-## Public API (uac2_host.h)
+- The application installs the USB Host Library (`usb_host_install()`) and runs `usb_host_lib_handle_events()` in a task. The driver does neither.
+- Order of calls: `uac2_host_install()`, driver callback, `uac2_host_device_open()`, `uac2_host_device_start()`, `uac2_host_device_get_stream_info()`, `uac2_host_device_write()` or `uac2_host_device_read()`, `uac2_host_device_stop()`, `uac2_host_device_close()`, `uac2_host_uninstall()`.
 
-### Types
-- `uac2_host_device_handle_t` — opaque device handle (pointer to internal `uac2_iface_t`)
-- `uac2_host_driver_config_t` — driver install config: `{ create_background_task, task_priority, stack_size, core_id, callback, callback_arg }`; with WiFi running, `task_priority` must be `configMAX_PRIORITIES - 1` (24), or a busy network causes gaps of 3 to 6 ms (component README, known issues)
-- `uac2_host_device_config_t` — device open config: `{ addr, iface_num, buffer_size, buffer_threshold, callback, callback_arg }`; `buffer_size` must hold one packet (else start() tries the next alt, then returns ESP_ERR_INVALID_SIZE) and the threshold must not exceed it
-- `uac2_host_stream_config_t` — stream config: `{ sample_freq, bit_resolution, channels, flags }`; `flags` takes `UAC2_FLAG_STREAM_SUSPEND_AFTER_START` (start() configures the stream and selects its alt but submits nothing; `resume()` begins transfers) and `UAC2_FLAG_STREAM_RESET_DEVICE_BUFFER` (start() and resume() select another alt of the interface just before the stream's own, so a device that keeps its buffer position between streams, such as the miniDSP 2x4 HD, always takes the same time to play; without it some streams sound one packet, 1 ms, later)
-- `uac2_host_driver_event_t` — `UAC2_HOST_DRIVER_EVENT_TX_CONNECTED`, `UAC2_HOST_DRIVER_EVENT_RX_CONNECTED`
-- `uac2_host_driver_event_cb_t` — callback signature `void(addr, iface_num, event, arg)`
-- `uac2_host_device_event_t` — `TX_DONE`, `RX_DONE`, `TRANSFER_ERROR` (a transfer's audio is lost, the stream goes on), `STREAM_ERROR` (the stream has ended: too many failures in a row, or nothing completed for about half a second; stop, then start again, and power-cycle the root port first if stop() returns ESP_ERR_TIMEOUT), `DISCONNECTED`
-- `uac2_host_device_event_cb_t` — callback signature `void(handle, event, arg)`
-- `uac2_device_info_t` — parsed descriptor info (AS interfaces, clock sources/selectors/multipliers, terminals) + VID/PID/strings
-- `uac2_sample_rate_range_t` — `{ min, max, res }`
-- `uac2_volume_range_t` — `{ min, max, res }`
-- `uac2_host_dev_alt_param_t` — alternate-setting parameters including data/feedback endpoints
-- `uac2_ep_sync_type_t` — `UAC2_EP_SYNC_NONE/ASYNC/ADAPTIVE/SYNC` (data endpoint bmAttributes bits 3..2)
-- `uac2_host_stream_info_t` — started stream: `{ alt_setting, channels, bit_resolution, sub_slot_size, sample_freq, ep_max_packet_size, ep_addr, fb_ep_addr, sync_type, active }`
-- `uac2_host_buffer_status_t` — `{ ring_bytes, ring_capacity, ring_us, in_flight_us, underrun_bytes, dropped_bytes, missed_frames }` (since start/resume: TX silence after the first written audio, RX ring-full drops, and 1 ms USB frames that went without their packet because the ESP32 was too busy to send it, or whose packet failed, which is a gap in the audio; it shows up about 12 ms after the gap, and can go down again when a busy CPU held up the callbacks and not the packets)
+## Rules for every call
 
-### Functions
+- Both callbacks run on the driver's event task. They must not block and must not call driver functions. Hand the event to another task.
+- Call the driver from tasks with a lower priority than its event task.
+- Calls on one handle run one after the other. Each waits up to 5 s for the previous one, then returns `ESP_ERR_TIMEOUT`. `write()`, `read()`, `get_buffer_status()`, `get_start_time()`, `get_audio_start_time()`, `get_feedback()`, `get_info()` and `uac2_host_get_device_alt_param()` don't wait.
+
+| Error from any call | Cause |
+|---|---|
+| `ESP_ERR_INVALID_ARG` | A NULL argument, or a handle that is not open (`write()`, `read()` and `get_buffer_status()` return `ESP_ERR_INVALID_STATE` for such a handle) |
+| `ESP_ERR_INVALID_STATE` | The driver is not installed or is being uninstalled, the handle is being closed, or a control request that timed out is still pending |
+| `ESP_FAIL` | The device refused a control request (STALL), or the transfer failed |
+| `ESP_ERR_TIMEOUT` | The device did not answer a control request within `CONFIG_UAC2_CTRL_XFER_TIMEOUT_MS`. Further requests return `ESP_ERR_INVALID_STATE` until it answers or disconnects |
+
+## Driver
+
 ```c
-// Driver lifecycle (Espressif class driver pattern)
-esp_err_t uac2_host_install(const uac2_host_driver_config_t *config);  // already-attached devices are reported on the first event pump; with CONFIG_UAC2_STOP_STREAMS_ON_RESTART, registers an esp_restart() handler
+typedef enum {
+    UAC2_HOST_DRIVER_EVENT_TX_CONNECTED = 0,
+    UAC2_HOST_DRIVER_EVENT_RX_CONNECTED,
+} uac2_host_driver_event_t;
+
+typedef void (*uac2_host_driver_event_cb_t)(uint8_t addr, uint8_t iface_num,
+                                            const uac2_host_driver_event_t event, void *arg);
+
+typedef struct {
+    bool create_background_task;
+    size_t task_priority;
+    size_t stack_size;
+    BaseType_t core_id;
+    uac2_host_driver_event_cb_t callback;
+    void *callback_arg;
+} uac2_host_driver_config_t;
+
+esp_err_t uac2_host_install(const uac2_host_driver_config_t *config);
 esp_err_t uac2_host_uninstall(void);
-esp_err_t uac2_host_handle_events(TickType_t timeout);  // manual event pump (if no background task); stop when it returns ESP_FAIL. Uninstall waits only for an in-progress call, so it can be called from the pumping task between calls (never from a driver callback)
-
-// Device lifecycle (per-interface handles from driver callback)
-esp_err_t uac2_host_device_open(const uac2_host_device_config_t *config, uac2_host_device_handle_t *handle);
-esp_err_t uac2_host_device_close(uac2_host_device_handle_t handle);
-esp_err_t uac2_host_device_get_info(uac2_host_device_handle_t handle, uac2_device_info_t *info);
-esp_err_t uac2_host_get_device_alt_param(uac2_host_device_handle_t handle, uint8_t alt, uac2_host_dev_alt_param_t *param);
-void      uac2_host_device_print_info(uac2_host_device_handle_t handle);
-
-// Streaming
-esp_err_t uac2_host_device_start(uac2_host_device_handle_t handle, const uac2_host_stream_config_t *config);  // tries matching alts best first
-esp_err_t uac2_host_device_stop(uac2_host_device_handle_t handle);    // discards queued audio; drain first (get_buffer_status)
-esp_err_t uac2_host_device_write(handle, data, size, timeout_ms);  // TX: blocks if ringbuf full; returns once queued; size > ring = ESP_ERR_INVALID_SIZE
-esp_err_t uac2_host_device_read(handle, buf, size, &bytes_read, timeout_ms);  // RX
-esp_err_t uac2_host_device_suspend(handle);   // pause without realloc
-esp_err_t uac2_host_device_resume(handle);    // resume after suspend
-int64_t   uac2_host_device_get_start_time(handle);  // esp_timer us when the first (silent) URB was submitted; written audio goes out 12-13 ms later
-int64_t   uac2_host_device_get_audio_start_time(handle);  // TX: esp_timer us when the first written audio went out, 0 until it has; within about 0.02 ms when the CPU isn't busy, better after more transfers
-uint32_t  uac2_host_device_get_feedback(handle);    // 16.16 samples/frame, 0 if unavailable
-esp_err_t uac2_host_device_get_stream_info(handle, &info);     // alt chosen, bits, sub_slot_size, rate, endpoints, sync type
-esp_err_t uac2_host_device_get_buffer_status(handle, &status); // queued ring bytes/us + in-flight us (latency, drain before stop)
-
-// Clock control
-esp_err_t uac2_host_device_get_sample_rate(handle, &rate);
-esp_err_t uac2_host_device_set_sample_rate(handle, rate);  // ESP_ERR_INVALID_STATE while any stream on the device is started/suspended; ESP_ERR_NOT_SUPPORTED if not advertised
-esp_err_t uac2_host_device_get_sample_rate_range(handle, ranges, &count);  // count in: capacity (0 = UAC2_MAX_SAMPLE_RATE_RANGES), out: written
-esp_err_t uac2_host_device_get_clock_valid(handle, &valid);
-
-// Volume/mute (feature unit). Setters return ESP_ERR_NOT_SUPPORTED, without a request, for a
-// control the descriptor marks read-only (uac2_feature_unit_t.*_wr_ch_map); getters still read it.
-esp_err_t uac2_host_device_set_volume(handle, channel, volume_db256);  // checked against RANGE (malformed RANGE = ESP_ERR_INVALID_RESPONSE); unchecked if the device reports none
-esp_err_t uac2_host_device_get_volume(handle, channel, &volume_db256);
-esp_err_t uac2_host_device_set_mute(handle, channel, mute);
-esp_err_t uac2_host_device_get_mute(handle, channel, &mute);
-esp_err_t uac2_host_device_get_volume_range(handle, channel, ranges, &count);  // count in: capacity (0 = UAC2_MAX_VOLUME_RANGES), out: written
-esp_err_t uac2_host_device_set_volume_percent(handle, channel, percent);
-esp_err_t uac2_host_device_get_volume_percent(handle, channel, &percent);
-esp_err_t uac2_host_device_set_volume_all_channels(handle, volume_db256);  // falls back to per-channel if master STALLs; skips read-only channels
-esp_err_t uac2_host_device_set_mute_all_channels(handle, mute);            // same fallback; mute before start to avoid pops
-
-// Event callback fires from driver task — must not block or call driver APIs.
+esp_err_t uac2_host_handle_events(TickType_t timeout);
 ```
 
-### Constants (configurable via Kconfig)
+- The callback comes once per streaming interface: `TX_CONNECTED` for playback, `RX_CONNECTED` for capture. Up to 8 devices that were attached before the install are reported at the first event pump.
+- `task_priority`: 20, or 24 (`configMAX_PRIORITIES - 1`) with WiFi. Below 24, a busy network causes gaps of 3 to 6 ms in playback. `stack_size`: 6144 in the examples. `core_id`: a core or `tskNO_AFFINITY`.
+- `install()` returns `ESP_ERR_INVALID_ARG` without a callback, or for a priority or stack size of 0 with `create_background_task`; `ESP_ERR_INVALID_STATE` when already installed; `ESP_ERR_NO_MEM`; or the error of `usb_host_client_register()`.
+- `handle_events()` is for `create_background_task = false`. Call it in a loop from one task. After `ESP_OK` and `ESP_ERR_TIMEOUT`, call it again. `ESP_FAIL` means that an uninstall has started: stop. `ESP_ERR_INVALID_STATE` means not installed, or another call is running.
+- `uninstall()` returns `ESP_ERR_INVALID_STATE` while an interface is open, another uninstall runs, or a control request that timed out is still pending. It returns `ESP_OK` when nothing is installed. It may be called from the pumping task between calls, but not from a callback.
+
+## Devices
+
 ```c
-#define UAC2_HOST_VER_MAJOR         0
-#define UAC2_HOST_VER_MINOR         2
-#define UAC2_HOST_VER_PATCH         0
-#define UAC2_NUM_ISOC_URBS          3       // URBs in flight (Kconfig: UAC2_NUM_ISOC_URBS)
-#define UAC2_NUM_PACKETS_PER_URB    3       // 1ms packets per URB (Kconfig: UAC2_NUM_PACKETS_PER_URB, 1-8)
-#define UAC2_CTRL_XFER_TIMEOUT_MS   5000    // Kconfig: UAC2_CTRL_XFER_TIMEOUT_MS
-#define UAC2_CTRL_XFER_MAX_SIZE     256     // Kconfig: UAC2_CTRL_XFER_MAX_SIZE (range 194-1024; sample-rate GET_RANGE needs 194)
-#define UAC2_MAX_CONSECUTIVE_ERRORS 10      // Kconfig: UAC2_MAX_CONSECUTIVE_ERRORS
-#define UAC2_MAX_SAMPLE_RATE_RANGES 16
-#define UAC2_MAX_AS_INTERFACES      8       // AS interface/alt pairs kept per device (uac2_desc.h)
-#define UAC2_HOST_DUPLEX_FIFO_NPTX_LINES 16 // fifo_settings_custom for playback + capture (with PTX 90, RX 94)
-#define UAC2_MAX_STRING_LEN         64      // VID/PID/strings in uac2_device_info_t
-// Kconfig UAC2_ALLOW_UNADVERTISED_RATES (default n): send rates outside the clock's RANGE with a warning
-// Kconfig UAC2_STOP_STREAMS_ON_RESTART (default n): stop started streams before esp_restart()
+typedef struct uac2_interface *uac2_host_device_handle_t;
+
+typedef enum {
+    UAC2_HOST_DEVICE_EVENT_TX_DONE = 0,
+    UAC2_HOST_DEVICE_EVENT_RX_DONE,
+    UAC2_HOST_DEVICE_EVENT_TRANSFER_ERROR,
+    UAC2_HOST_DEVICE_EVENT_DISCONNECTED,
+    UAC2_HOST_DEVICE_EVENT_STREAM_ERROR,
+} uac2_host_device_event_t;
+
+typedef void (*uac2_host_device_event_cb_t)(uac2_host_device_handle_t dev,
+                                            const uac2_host_device_event_t event, void *arg);
+
+typedef struct {
+    uint8_t addr;
+    uint8_t iface_num;
+    uint32_t buffer_size;
+    uint32_t buffer_threshold;
+    uac2_host_device_event_cb_t callback;
+    void *callback_arg;
+} uac2_host_device_config_t;
+
+typedef struct {
+    uint8_t  alt_setting;
+    uint8_t  channels;
+    uint8_t  bit_resolution;
+    uint8_t  sub_slot_size;
+    uint16_t ep_max_packet_size;
+    uint8_t  ep_addr;
+    uint8_t  fb_ep_addr;
+} uac2_host_dev_alt_param_t;
+
+esp_err_t uac2_host_device_open(const uac2_host_device_config_t *config,
+                                uac2_host_device_handle_t *out_handle);
+esp_err_t uac2_host_device_close(uac2_host_device_handle_t dev);
+esp_err_t uac2_host_device_get_info(uac2_host_device_handle_t dev, uac2_device_info_t *info);
+esp_err_t uac2_host_get_device_alt_param(uac2_host_device_handle_t dev, uint8_t alt,
+                                         uac2_host_dev_alt_param_t *param);
+void uac2_host_device_print_info(uac2_host_device_handle_t dev);
 ```
 
-## Internal Design
+- A handle stands for one streaming interface. `addr` and `iface_num` come from the driver callback, and the interface decides the direction.
+- `buffer_size` 0 means 100 packets, about 100 ms. `buffer_threshold` 0 means half of it. `callback` may be NULL.
+- `open()` returns `ESP_ERR_INVALID_STATE` when the interface is already open or the device is gone, `ESP_ERR_NOT_FOUND` when the device has no such streaming interface, `ESP_ERR_NOT_SUPPORTED` for a low-speed device or one without a UAC2 function, and `ESP_ERR_NO_MEM`.
+- `close()` stops the stream first. After an error the handle stays valid: call it again until it returns `ESP_OK`. `ESP_ERR_INVALID_ARG` means already closed. `ESP_ERR_TIMEOUT` with the device connected usually means a [lost USB channel](components/usb_host_uac2/README.md#events-and-recovery). Closing the last interface of a device closes the USB device.
+- `get_info()` copies the parsed descriptors, 568 bytes (see Parsed descriptors).
+- `uac2_host_get_device_alt_param()` takes the alternate setting's number, 1 or higher. `ESP_ERR_NOT_FOUND` means that the interface has no usable alternate setting with that number.
+- `print_info()` logs the topology, clock, controls and endpoints.
 
-### Stream Lifecycle
-1. `device_start`: collect the AS alts matching the format, best first (`find_matching_as_ifaces`) → take `dev->stream_mutex` + duplex guard + shared-clock check → for each alt: descriptor checks (`check_alt_usable`: data EP bInterval must be 1, URB must fit the HCD's 61-frame ISOC list, fractional rates need feedback on async endpoints) → `stream_resources_alloc` (URBs, ringbuf, feedback URB) → `usb_host_interface_claim` → set sample rate (refused if not in the clock's RANGE, read back and warned on mismatch) → `ctrl_request_no_data(SET_INTERFACE, alt)` → `stream_submit_urbs`. An alt-specific failure (descriptor checks, packet size above MPS, claim refused because the HCD cannot fit the endpoint) moves on to the next alt; anything else ends the start. The clock is set before SET_INTERFACE, as Linux snd-usb-audio does for UAC2.
-2. Streaming: TX callback reads from ringbuf, sizes each packet from the feedback value (nominal rate until the first report) or, without a feedback endpoint (adaptive/synchronous sinks), from exact integer arithmetic (`uac2_tx_next_nominal_samples`: 44.1 kHz = nine 44-frame packets and one 45-frame packet per 10 ms), resubmits URB. RX callback writes to ringbuf, resubmits. Per-packet skips/errors/drops are aggregated and logged at most once per second. The URB goes back to the bus before anything is logged or the app is called: a log line takes 3 ms of UART time. TX takes only whole sample frames from the ringbuf, so a write that ends inside a frame can't move the channels.
-   - A failed transfer halts its pipe and the library returns the URBs behind it as CANCELED. The callbacks only retire them; `tend_streams()`, run by the event pump after `usb_host_client_handle_events()`, clears the pipe and submits them again. Not in the callback: the library flushes the pipe when it handles the error and aborts if the pipe isn't halted then.
-   - `tend_streams()` also looks at every running stream every `UAC2_STALL_LOOK_MS`; after `UAC2_STALL_LOOKS` looks without a completed data URB it reports `STREAM_ERROR` (a lost channel reports nothing by itself). The event pump splits its wait into slices of that length while a stream runs.
-3. `device_stop`: set state IDLE under spinlock → `stream_quiesce()`: wait for `urb_cbs_running` to reach 0 (a URB callback that found the stream ACTIVE before the change may still resubmit; once none runs, none can; if one still runs after 2 s, return ESP_ERR_TIMEOUT having changed nothing, stream in ERROR, resources kept), then wait up to `UAC2_URB_DRAIN_MS` (URBs × packets + 32 + 50 ms) for `urbs_in_flight` to reach 0 (callbacks retire URBs once not ACTIVE; isochronous URBs complete on schedule). An endpoint whose URB reported a failure (`ep_failed`/`fb_ep_failed`, set by the `*_xfer_done` callbacks) is halted, flushed and cleared: a channel error had halted the pipe with URBs queued behind it. URBs still out with no failure reported get another `UAC2_LOST_URB_MS` (1 s; not after `tend_streams()` has already given up on the stream), then it returns ESP_ERR_TIMEOUT: the controller lost the channel (esp-usb#627), only power-cycling the root port gets them back, and a halt would wait forever. Then `ctrl_request_no_data(SET_INTERFACE, 0)` → wait for `urbs_in_flight` and `urb_cbs_running` → `usb_host_interface_release` → wait for `rw_users` (wake blocked read/write) → `stream_resources_free`. Releasing only after the URBs quiesce avoids espressif/usb's 10-tick sleep in `usb_host_interface_release()` (IDF 6.x; ~100 ms per stop at 100 Hz) and IDF 5.x's #17707 refusals; startup abort and suspend use the same order. The driver never halts a pipe with a URB executing: esp-usb's `_pipe_cmd_halt()` (still in espressif/usb 1.7.0) waits for the channel with no timeout, and a channel error during that wait never wakes it, which would hang stop/suspend forever; halting an idle or error-halted pipe returns at once. URBs drain before SET_INTERFACE(0), as Linux kills its URBs before selecting alt 0, so the device keeps its endpoints while transfers are in flight. Polling waits use `poll_delay()` (at least one tick: `pdMS_TO_TICKS(5)` is 0 at 100 Hz)
-4. `device_suspend`/`device_resume`: pause/resume streaming without URB/ringbuf reallocation.
+| Event | Meaning |
+|---|---|
+| `TX_DONE` | The ring buffer fell below the threshold. Comes once until the next `write()` |
+| `RX_DONE` | The ring buffer holds at least the threshold. Comes with every transfer while it does |
+| `TRANSFER_ERROR` | A transfer failed. Its audio is lost, and the stream goes on |
+| `STREAM_ERROR` | The stream has ended: `CONFIG_UAC2_MAX_CONSECUTIVE_ERRORS` transfers failed in a row, or none completed for about half a second. Call `stop()`, then `start()`. When `stop()` returns `ESP_ERR_TIMEOUT`, power-cycle the root port |
+| `DISCONNECTED` | The device is gone. Call `close()` from a task |
 
-### Feedback Handling
-Async playback uses a feedback endpoint (EP IN, isochronous). The driver requests the endpoint's wMaxPacketSize (ESP-IDF rejects an ISOC IN request that is not a multiple of it) and decodes by length: 4 bytes are 16.16 (XMOS devices such as the miniDSP send this at full speed), 3 bytes are the USB spec's 10.14. The driver accumulates the fractional part and adjusts packet size (one extra sample when accumulator overflows). This prevents device buffer drift during sustained playback. Feedback is followed at every sample rate, including integer-kHz rates (the miniDSP reports e.g. 48.0009 at 48 kHz); before the first report, or if a report is more than 1 sample/frame from nominal, the nominal rate is used. Endpoints without a feedback endpoint (adaptive or synchronous sinks, which follow the host's frame timing) get exact integer sizing instead (`uac2_tx_next_nominal_samples`, nine 44-frame and one 45-frame packet per 10 ms at 44.1 kHz); a fractional rate on an asynchronous endpoint without feedback is refused at start.
+## Streams
 
-### Control Transfers
-All control requests go through `ctrl_request()` which serializes access via a mutex + completion semaphore. Class requests address `dev->ac_iface_num`, the first protocol-0x20 AudioControl interface (a trailing UAC1/MIDI AC interface is ignored); only that function's streaming interfaces are collected (its IAD's range, or those before a second UAC2 AC interface without IADs). IN requests are sized to whole `bMaxPacketSize0` packets. After a failed transfer, ESP-IDF 5.x refuses EP0 submissions until its library task clears the pipe, so the next submit retries `ESP_ERR_INVALID_STATE` for up to `UAC2_EP0_RECOVERY_US`. A clock-setup error that leaves EP0 unusable (timeout, orphan pending) is returned as is rather than followed by another request (`ctrl_err_blocks_ep0`). For requests with no response data (SET_INTERFACE, SET_CUR), use `ctrl_request_no_data()` which auto-releases the mutex. For GET requests, `ctrl_get_cur`/`ctrl_get_range` wrappers copy response data then release.
+```c
+typedef struct {
+    uint8_t  channels;
+    uint8_t  bit_resolution;
+    uint32_t sample_freq;
+    uint16_t flags;
+} uac2_host_stream_config_t;
 
-ESP-IDF rejects `usb_host_endpoint_halt/flush` on EP0 and does not implement `timeout_ms`, so a timed-out control transfer cannot be cancelled. `ctrl_request()` marks it abandoned; the next request first consumes its late completion (or fails with `ESP_ERR_INVALID_STATE` while it is still pending). If the device is destroyed while it is still in flight, the URB and the USB device handle are orphaned (ESP-IDF asserts if the last handle is closed with a control transfer in flight) and released on the event task once the URB completes; that device cannot be reopened meanwhile, and `uac2_host_uninstall()` refuses while any orphan is pending. Each device allocates its orphan node with the control URB, so orphaning cannot fail or run out of slots. Separately, the in-tree USB Host Library of ESP-IDF 5.x (every release through 5.5.x) notifies a control completion before decrementing the device's in-flight count, so a task with higher priority than the USB Host library task can close the device too early and hit the same assert; `close_device_after_ctrl()` (used by `device_destroy()` and orphan reclaim) blocks 10 ms first on IDF < 6. `espressif/usb` 1.6.0, which the manifest requires on IDF 6.x, fixes the ordering.
+typedef enum {
+    UAC2_EP_SYNC_NONE = 0,
+    UAC2_EP_SYNC_ASYNC = 1,
+    UAC2_EP_SYNC_ADAPTIVE = 2,
+    UAC2_EP_SYNC_SYNC = 3,
+} uac2_ep_sync_type_t;
 
-### Descriptor Validation
-`uac2_parse_config_descriptor()` rejects the whole configuration if any descriptor has `bLength < 2`, overruns `wTotalLength`, or is an INTERFACE/ENDPOINT descriptor shorter than 9/7 bytes: ESP-IDF's own descriptor walk, used by `usb_host_interface_claim()`, never advances past `bLength < 2` and reads those descriptors' full fields regardless of length. It assigns only the first `bNumEndpoints` endpoint descriptors to an alt, drops alts whose declared endpoints are missing or whose format isn't Type I signed PCM in 1-4 byte subslots (`bmFormats` without the PCM bit, such as IEEE float, DSD raw data or unsigned PCM8; no Type I format descriptor; `bSubslotSize` 0 or above 4; a `bmFormats` of 0 counts as PCM; as in Linux, only an alt's first AS_GENERAL and FORMAT_TYPE descriptors count), and finally keeps only alts whose interface descriptor and endpoints are exactly what ESP-IDF's `usb_parse_interface_descriptor()` / `usb_parse_endpoint_descriptor_by_index()` return. That lookup takes the first matching interface/alt and walks past interface boundaries for endpoints, so duplicate or misordered descriptors could otherwise make it claim endpoints other than the ones validated at stream start.
+typedef struct {
+    uint8_t  alt_setting;
+    uint8_t  channels;
+    uint8_t  bit_resolution;
+    uint8_t  sub_slot_size;
+    uint32_t sample_freq;
+    uint16_t ep_max_packet_size;
+    uint8_t  ep_addr;
+    uint8_t  fb_ep_addr;
+    uac2_ep_sync_type_t sync_type;
+    bool     active;
+} uac2_host_stream_info_t;
 
-### Thread Safety
-- `iface->state_lock` (portMUX spinlock, per-interface): protects `iface->state` transitions. Callbacks check state under this lock before resubmitting URBs.
-- `io_users` (atomic_uint): runtime references on an interface (public API calls and the disconnect handler). Taken only under `s_uac2_lock` while the interface is linked; `device_close()` unlinks only when it reaches 0, checked under the same lock.
-- `rw_users` (atomic_uint): tasks inside `device_write`/`device_read`. Teardown leaves ACTIVE first, then waits for this to reach 0 before flushing or deleting the ring buffer.
-- `dev->stream_mutex` (FreeRTOS mutex, per physical device): held across `device_start`/`device_resume` and across `set_sample_rate`'s check-and-SET, so concurrent starts on sibling interfaces cannot both pass the ESP32-S3 duplex guard and the shared clock cannot change under a stream that is starting.
-- `ctrl_mutex` (FreeRTOS mutex): serializes control transfer access. WARNING: `ctrl_request()` holds mutex after success — caller must release after reading response data.
-- `iface->closing` (_Atomic bool): set during `device_close()` so new API calls are rejected while teardown is in progress.
-- `urbs_in_flight` (atomic_int): tracks in-flight URBs, data and feedback, for clean shutdown; `fb_in_flight` says whether the feedback URB is among them. `tend_stream()` counts itself in `urb_cbs_running`, so teardown waits for it as for a URB callback.
-- `consecutive_errors` / `fb_consecutive_errors` (atomic_int): data-URB and feedback-URB error counts, each stopping the stream at `UAC2_MAX_CONSECUTIVE_ERRORS`. Kept separate so a working feedback EP cannot reset the count of a dead data EP. A feedback URB only counts as good when its packet status is COMPLETED (the HCD reports the URB COMPLETED regardless); a SKIPPED packet keeps the last value and is not counted as an error.
-- Restart hook (CONFIG_UAC2_STOP_STREAMS_ON_RESTART, default off): `uac2_host_install()` registers `stop_streams_on_restart()` with `esp_register_shutdown_handler()` (unregistered at uninstall). It visits every interface one at a time (rescanning under `s_uac2_lock`, marked by `restart_pass`), holding an `io_users` reference so close() can't free it, takes its `api_mutex`, which waits out a start/stop/suspend/close under way, and runs `stream_stop_internal()` on any started stream (the test close() uses: not IDLE, or resources held; SUSPEND_AFTER_START leaves READY with its alt selected). Concurrent calls are serialized: a second caller waits for the first pass. It skips them when `esp_restart()` runs on `driver->events_task` (the task that last pumped events), since transfers complete there and stop() would only time out. Why it's optional: esp_restart() leaves the USB OTG controller running, and the miniDSP 2x4 HD's occasional silent state followed hardware resets mid-stream, never a software restart (0 of 2).
-- Lifecycle mutex (static, never deleted): serializes install/uninstall/open/close, so a call racing uninstall never blocks on freed memory; a second concurrent uninstall returns `ESP_ERR_INVALID_STATE`. The background event task is bound to its installation and uninstall always waits for it to exit. `uac2_host_handle_events()` allows one caller at a time (`ESP_ERR_INVALID_STATE` otherwise).
-- `fb_value` (atomic_uint): feedback value written by feedback callback, read by TX submit.
-- `first_frame_us` (_Atomic int64_t): microsecond timestamp, write-once.
-- `tx_done_pending` (bool): single-shot flag to prevent TX_DONE event spam during underrun.
+typedef struct {
+    uint32_t ring_bytes;
+    uint32_t ring_capacity;
+    uint32_t ring_us;
+    uint32_t in_flight_us;
+    uint32_t underrun_bytes;
+    uint32_t dropped_bytes;
+    uint32_t missed_frames;
+} uac2_host_buffer_status_t;
+
+esp_err_t uac2_host_device_start(uac2_host_device_handle_t dev, const uac2_host_stream_config_t *config);
+esp_err_t uac2_host_device_stop(uac2_host_device_handle_t dev);
+esp_err_t uac2_host_device_suspend(uac2_host_device_handle_t dev);
+esp_err_t uac2_host_device_resume(uac2_host_device_handle_t dev);
+esp_err_t uac2_host_device_write(uac2_host_device_handle_t dev, const uint8_t *data,
+                                 uint32_t size, uint32_t timeout_ms);
+esp_err_t uac2_host_device_read(uac2_host_device_handle_t dev, uint8_t *data, uint32_t size,
+                                uint32_t *bytes_read, uint32_t timeout_ms);
+esp_err_t uac2_host_device_get_stream_info(uac2_host_device_handle_t dev, uac2_host_stream_info_t *info);
+esp_err_t uac2_host_device_get_buffer_status(uac2_host_device_handle_t dev, uac2_host_buffer_status_t *status);
+int64_t uac2_host_device_get_start_time(uac2_host_device_handle_t dev);
+int64_t uac2_host_device_get_audio_start_time(uac2_host_device_handle_t dev);
+uint32_t uac2_host_device_get_feedback(uac2_host_device_handle_t dev);
+```
+
+`start()`:
+
+- `sample_freq` is required. `channels` 0 matches any count. `bit_resolution` 0 matches any depth, highest first.
+- It sets the device's clock, and picks the first matching alternate setting that can carry the stream.
+- `flags` is 0 or a combination of:
+  - `UAC2_FLAG_STREAM_SUSPEND_AFTER_START`: prepare everything but send nothing until `resume()`.
+  - `UAC2_FLAG_STREAM_RESET_DEVICE_BUFFER`: select another alternate setting just before the stream's own, in `start()` and `resume()`, so that the device starts with an empty buffer. Without it, a miniDSP 2x4 HD plays some streams 1 ms later than others. It costs one control request and may interrupt a capture stream on the same device.
+
+| `start()` returns | Cause |
+|---|---|
+| `ESP_ERR_NOT_FOUND` | No alternate setting has the requested format |
+| `ESP_ERR_NOT_SUPPORTED` | The device doesn't advertise the rate, a stream in the other direction runs without `CONFIG_UAC2_ALLOW_DUPLEX`, the endpoint doesn't fit the USB FIFO, the data endpoint's `bInterval` isn't 1, or the rate isn't a multiple of 1 kHz (44.1 kHz) and the asynchronous playback endpoint has no feedback |
+| `ESP_ERR_INVALID_SIZE` | 1 ms of audio is larger than the endpoint's packet, `buffer_size` is smaller than it, or `buffer_threshold` is larger than `buffer_size` |
+| `ESP_ERR_INVALID_STATE` | A stream is already started, the device is gone, the previous stream was not stopped, or another stream on the device runs at a different rate |
+| `ESP_ERR_NO_MEM` | The ring buffer or the transfers can't be allocated |
+
+`write()` and `read()`:
+
+- Samples are signed little-endian PCM, channels interleaved, `sub_slot_size` bytes per sample. The `bit_resolution` valid bits are at the top of the slot: shift a 24-bit sample left by 8 for a 4-byte slot.
+- `write()` queues all of the data or nothing, and returns once it is queued. A write may end inside a sample frame. `ESP_ERR_TIMEOUT`: the ring buffer stayed full, nothing was queued. `ESP_ERR_INVALID_SIZE`: larger than the ring buffer.
+- `read()` returns 1 to `size` bytes in `*bytes_read`. `ESP_ERR_TIMEOUT`: no data arrived.
+- Both return `ESP_ERR_INVALID_STATE` when the stream isn't running: stopped, suspended, ended by an error, disconnected or closed.
+- `timeout_ms` is rounded down to RTOS ticks. At 100 Hz, a value below 10 doesn't wait.
+- An empty ring buffer plays as silence. A full one drops new captured audio.
+
+`stop()`, `suspend()` and `resume()`:
+
+- `stop()` and `suspend()` discard the ring buffer, and wait for the submitted transfers (9 ms by default). To play everything, first wait until `ring_bytes` is 0.
+- `stop()` frees the ring buffer and the transfers. `suspend()` keeps them.
+- `ESP_ERR_TIMEOUT` from both usually means that the USB controller lost the endpoint's channel. It comes after about a second, or after 0.1 s when `STREAM_ERROR` has already reported the loss.
+- `suspend()` returns `ESP_ERR_INVALID_STATE` without a running stream. `resume()` returns it when no stream is started, the device is gone, or another stream on the device now runs at a different rate.
+
+Status:
+
+- `get_stream_info()` works while the stream runs or is suspended (`active` false), `get_buffer_status()` only while it runs. Both return `ESP_ERR_INVALID_STATE` otherwise.
+- `ring_bytes` and `ring_us`: audio in the ring buffer. `in_flight_us`: audio in submitted transfers. Their sum is about the delay from `write()` to the bus.
+- `underrun_bytes`: silence sent because the ring buffer was empty, after the first written audio. `dropped_bytes`: captured bytes lost to a full ring buffer. `missed_frames`: 1 ms USB frames without their packet, and failed packets, each a gap in the audio. All three count from `start()` or `resume()`. `missed_frames` shows a gap about 12 ms late and can go down again.
+- `get_start_time()`: `esp_timer_get_time()` when the first transfer was submitted. It carries silence; written audio follows 12 to 13 ms later by default.
+- `get_audio_start_time()`: `esp_timer_get_time()` when the first written audio went out, 10 to 20 µs late on an ESP32-S3 with little else to do. It can still move to an earlier, more exact time during the first second.
+- `get_feedback()`: samples per USB frame as 16.16 fixed point, 0x00300000 at 48 kHz.
+- These three return 0 when there is no value yet or no running stream.
+
+## Clock
+
+```c
+typedef struct {
+    uint32_t min;
+    uint32_t max;
+    uint32_t res;
+} uac2_sample_rate_range_t;
+
+esp_err_t uac2_host_device_get_sample_rate(uac2_host_device_handle_t dev, uint32_t *sample_rate);
+esp_err_t uac2_host_device_set_sample_rate(uac2_host_device_handle_t dev, uint32_t sample_rate);
+esp_err_t uac2_host_device_get_sample_rate_range(uac2_host_device_handle_t dev,
+                                                 uac2_sample_rate_range_t *ranges, uint8_t *num_ranges);
+esp_err_t uac2_host_device_get_clock_valid(uac2_host_device_handle_t dev, bool *valid);
+```
+
+- All interfaces of a device share one clock. `set_sample_rate()` returns `ESP_ERR_INVALID_STATE` while a stream on the device is started or suspended. `start()` sets the stream's own rate, so most applications don't need it.
+- A rate outside the advertised ranges returns `ESP_ERR_NOT_SUPPORTED`, unless `CONFIG_UAC2_ALLOW_UNADVERTISED_RATES` is set, the ranges can't be read, or the device lists more than 16 (`UAC2_MAX_SAMPLE_RATE_RANGES`).
+- `num_ranges` holds the capacity of `ranges` on the way in (0 means 16) and the number of entries on the way out. `min` equals `max` for a single rate.
+- Without a clock source, all four return `ESP_ERR_NOT_SUPPORTED`.
+
+## Volume and mute
+
+```c
+typedef struct {
+    int16_t min;
+    int16_t max;
+    int16_t res;
+} uac2_volume_range_t;
+
+esp_err_t uac2_host_device_set_mute(uac2_host_device_handle_t dev, uint8_t channel, bool mute);
+esp_err_t uac2_host_device_get_mute(uac2_host_device_handle_t dev, uint8_t channel, bool *mute);
+esp_err_t uac2_host_device_set_volume(uac2_host_device_handle_t dev, uint8_t channel, int16_t volume_db256);
+esp_err_t uac2_host_device_get_volume(uac2_host_device_handle_t dev, uint8_t channel, int16_t *volume_db256);
+esp_err_t uac2_host_device_get_volume_range(uac2_host_device_handle_t dev, uint8_t channel,
+                                            uac2_volume_range_t *ranges, uint8_t *num_ranges);
+esp_err_t uac2_host_device_set_volume_percent(uac2_host_device_handle_t dev, uint8_t channel, uint8_t percent);
+esp_err_t uac2_host_device_get_volume_percent(uac2_host_device_handle_t dev, uint8_t channel, uint8_t *percent);
+esp_err_t uac2_host_device_set_volume_all_channels(uac2_host_device_handle_t dev, int16_t volume_db256);
+esp_err_t uac2_host_device_set_mute_all_channels(uac2_host_device_handle_t dev, bool mute);
+```
+
+- `channel` 0 is the master, 1 and up are single channels. Volumes and ranges are in 1/256 dB: -5120 is -20 dB.
+- `num_ranges` works as for the sample rates, with a capacity of 8 (`UAC2_MAX_VOLUME_RANGES`) for 0.
+- `set_volume_percent()` maps 0 to 100 linearly to the range in dB, rounded to the device's steps.
+- The `_all_channels()` calls set every channel that can be set, and ignore a refused master control when the device has single-channel ones.
+- `ESP_ERR_NOT_SUPPORTED`: the control is missing or read-only, no feature unit is directly connected to the stream's terminal, or (percent) the device reports no range. `ESP_ERR_INVALID_ARG`: the channel doesn't exist, or the volume is outside the range. `ESP_ERR_INVALID_RESPONSE`: the device's range is malformed.
+
+## Parsed descriptors
+
+`uac2_host_device_get_info()` fills these types from `usb/uac2_desc.h`:
+
+```c
+typedef struct {
+    uint8_t  clock_id;
+    uint8_t  attributes;
+    uint8_t  controls;
+    uint8_t  assoc_terminal;
+} uac2_clock_source_t;
+
+typedef struct {
+    uint8_t  clock_id;
+    uint8_t  nr_pins;
+    uint8_t  source_ids[4];
+} uac2_clock_selector_t;
+
+typedef struct {
+    uint8_t  clock_id;
+    uint8_t  source_id;
+    uint8_t  controls;
+} uac2_clock_multiplier_t;
+
+typedef struct {
+    uint8_t  terminal_id;
+    uint16_t terminal_type;
+    uint8_t  clock_source_id;
+    uint8_t  nr_channels;
+    bool     is_input;
+    uint8_t  source_id;
+} uac2_terminal_t;
+
+typedef struct {
+    uint8_t  unit_id;
+    uint8_t  source_id;
+    uint8_t  nr_channels;
+    bool     has_mute;
+    bool     has_volume;
+    uint32_t mute_ch_map;
+    uint32_t volume_ch_map;
+    uint32_t mute_wr_ch_map;
+    uint32_t volume_wr_ch_map;
+} uac2_feature_unit_t;
+
+typedef struct {
+    uint8_t  interface_num;
+    uint8_t  alt_setting;
+    uint8_t  terminal_link;
+    uint8_t  format_type;
+    uint8_t  nr_channels;
+    uint8_t  sub_slot_size;
+    uint8_t  bit_resolution;
+    uint8_t  ep_addr;
+    uint8_t  ep_attributes;
+    uint16_t ep_max_packet_size;
+    uint8_t  ep_interval;
+    uint8_t  fb_ep_addr;
+    uint16_t fb_ep_max_packet_size;
+    uint8_t  fb_ep_interval;
+} uac2_as_iface_t;
+
+typedef struct {
+    bool     is_uac2;
+    uint16_t bcdADC;
+    uint8_t  category;
+    uint8_t  ac_iface_num;
+    uint16_t vid;
+    uint16_t pid;
+    char     manufacturer[UAC2_MAX_STRING_LEN];
+    char     product[UAC2_MAX_STRING_LEN];
+    char     serial[UAC2_MAX_STRING_LEN];
+    uint8_t              num_clock_sources;
+    uac2_clock_source_t  clock_sources[UAC2_MAX_CLOCK_SOURCES];
+    uint8_t              num_clock_selectors;
+    uac2_clock_selector_t clock_selectors[UAC2_MAX_CLOCK_SELECTORS];
+    uint8_t              num_clock_multipliers;
+    uac2_clock_multiplier_t clock_multipliers[UAC2_MAX_CLOCK_MULTIPLIERS];
+    uint8_t              num_terminals;
+    uac2_terminal_t      terminals[UAC2_MAX_TERMINALS];
+    uint8_t              num_feature_units;
+    uac2_feature_unit_t  feature_units[UAC2_MAX_FEATURE_UNITS];
+    uint8_t              num_as_ifaces;
+    uac2_as_iface_t      as_ifaces[UAC2_MAX_AS_INTERFACES];
+} uac2_device_info_t;
+```
+
+- `as_ifaces[]` has one entry per interface and alternate setting. `ep_addr` with bit 7 set is a capture endpoint. `fb_ep_addr` is 0 without a feedback endpoint. Bits 3..2 of `ep_attributes` are the `uac2_ep_sync_type_t`.
+- In the `_ch_map` fields, bit N stands for channel N and bit 0 for the master. The `_wr_ch_map` fields hold the controls that can be set. `has_mute` and `has_volume` are for the master.
+- Kept per device: 4 clock sources, 4 selectors, 4 multipliers, 8 terminals, 4 feature units and 8 alternate settings. Further ones are skipped.
+- Strings are ASCII, at most 63 characters and a terminating zero (`UAC2_MAX_STRING_LEN` is 64). Other characters become `?`.
+
+## Options
+
+Component options, with default and range. The component README's [Configuration](components/usb_host_uac2/README.md#configuration) says what they do, and lists the USB Host Library's options.
+
+- `CONFIG_UAC2_NUM_ISOC_URBS`: 3 (2 to 8)
+- `CONFIG_UAC2_NUM_PACKETS_PER_URB`: 3 (1 to 8)
+- `CONFIG_UAC2_CTRL_XFER_TIMEOUT_MS`: 5000 (1000 to 30000)
+- `CONFIG_UAC2_CTRL_XFER_MAX_SIZE`: 256 (194 to 1024). The sample-rate range request needs 194 bytes
+- `CONFIG_UAC2_MAX_CONSECUTIVE_ERRORS`: 10 (1 to 100)
+- `CONFIG_UAC2_ALLOW_DUPLEX`, `CONFIG_UAC2_ALLOW_UNADVERTISED_RATES`, `CONFIG_UAC2_STOP_STREAMS_ON_RESTART`: off
+
+`UAC2_HOST_VER_MAJOR`, `UAC2_HOST_VER_MINOR` and `UAC2_HOST_VER_PATCH` hold the version (0, 3, 0).
+
+## Limits
+
+- ESP32-S3 at Full Speed only. UAC2 only: a UAC 1.0 device is ignored with an INFO log line.
+- Audio only. A device's HID interface is left to other USB Host clients.
+- One clock per device. The clock comes from the first output terminal that names one. A clock selector is followed through its first input pin, not its active one.
+- The first UAC2 audio function of a device, and its first 8 PCM alternate settings (`UAC2_MAX_AS_INTERFACES`). Alternate settings with missing endpoints or another format don't count.
+- Playback and capture at once needs `CONFIG_UAC2_ALLOW_DUPLEX` and a FIFO split (see Hardware Constraints).
+- No implicit feedback.
+- [Known issues](components/usb_host_uac2/README.md#known-issues): a USB channel that the controller loses, gaps from a late USB interrupt or a busy WiFi, and a miniDSP 2x4 HD that stays silent after an ESP32 hardware reset.
 
 ## Hardware Constraints
 
-- ESP32-S3 USB OTG: Full Speed only (12 Mbps). Sufficient for stereo 48kHz/24-bit (288 bytes/ms = 2.3 Mbps = 25% of bus).
-- DWC_OTG FIFO: 1024 bytes physical, 200 lines (800 bytes) usable after endpoint scratch space. With PERIODIC_OUT bias: NPTX=16, PTX=150, RX=34 lines (64/600/136 bytes). The HCD accepts an iso/interrupt OUT endpoint up to PTX*4 bytes, a control/bulk OUT up to NPTX*4, and any IN endpoint up to (RX-2)*4, checked per endpoint at claim.
-- With the presets, no simultaneous TX+RX: capture packets (~294 bytes) exceed the 128-byte IN limit. ESP-IDF 5.5+/espressif/usb `usb_host_config_t.fifo_settings_custom` with `UAC2_HOST_DUPLEX_FIFO_*` (16/90/94 lines: 64-byte control, 360-byte OUT, 368-byte IN) plus `CONFIG_UAC2_ALLOW_DUPLEX` allows it. Verified on the miniDSP 2x4 HD (IDF 6.1, 2026-10-30): 30 s with both streams at full rate, playback audible throughout. Its occasional stuck-silent state follows ESP32 hardware resets mid-stream, not duplex.
-- VBUS: the DevKitC-1 doesn't power its OTG port; bridge the `USB-OTG` solder pads on the back.
+- 48 kHz / 24-bit stereo takes 288 bytes per 1 ms frame, about 25% of the Full Speed bus.
+- The USB controller (DWC_OTG) has 1024 bytes of FIFO, of which 200 lines of 4 bytes are usable. The USB Host Library checks each endpoint when its interface is claimed: periodic OUT up to PTX x 4 bytes, control and bulk OUT up to NPTX x 4, any IN endpoint up to (RX - 2) x 4.
+- `CONFIG_USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT` gives NPTX/PTX/RX 16/150/34 lines (`espressif/usb` 1.6.1 and newer: 16/149/35), so playback endpoints fit up to 600 (596) bytes and IN endpoints up to 128 (132). Capture at 48 kHz / 24-bit stereo needs 288 to 294 bytes.
+- `UAC2_HOST_DUPLEX_FIFO_NPTX_LINES`, `UAC2_HOST_DUPLEX_FIFO_PTX_LINES` and `UAC2_HOST_DUPLEX_FIFO_RX_LINES` (16/90/94) fit playback endpoints up to 360 bytes and capture endpoints up to 368. They go into `usb_host_config_t.fifo_settings_custom` (ESP-IDF 5.5+ or `espressif/usb`).
+- An ESP32-S3-DevKitC-1 doesn't power its USB port until the `USB-OTG` solder pads on the back are bridged.
 
-## Kconfig
+## Internals
 
-```
-CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=512   # miniDSP config descriptor is 373 bytes
-CONFIG_USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT=y   # Bias FIFO for isochronous OUT
-# Other devices: CONTROL_TRANSFER_MAX_SIZE=1024 for composite headsets, CONFIG_USB_HOST_HUBS_SUPPORTED=y behind hubs
-# Component: CONFIG_UAC2_ALLOW_UNADVERTISED_RATES (default n), CONFIG_UAC2_ALLOW_DUPLEX (default n; needs fifo_settings_custom), CONFIG_UAC2_STOP_STREAMS_ON_RESTART (default n)
-```
+`uac2_device_t` is a physical device and `uac2_iface_t` one streaming interface, which is what a handle points to.
 
-## miniDSP 2x4 HD Simulator
+| File in `components/usb_host_uac2/` | Content |
+|---|---|
+| `uac2_host.c` | The driver |
+| `uac2_desc.c` | Descriptor parser: `uac2_parse_config_descriptor()`, `uac2_log_device_info()`, `uac2_terminal_type_str()` |
+| `uac2_tx_sizing.h` | Playback packet sizes and feedback decoding, private, tested on the host |
+| `CMakeLists.txt` | `REQUIRES usb`, `PRIV_REQUIRES esp_ringbuf esp_timer`. Compiles with `-Werror -Wextra` |
 
-Full composite USB device simulator at `simulators/minidsp-2x4hd/`. Runs on a second ESP32-S3 via TinyUSB.
+### Stream lifecycle
 
-### What It Provides
-- VID=0x2752, PID=0x0011, bcdDevice=0x0185 (byte-matched to real device)
-- 373-byte config descriptor matching real miniDSP exactly (5 interfaces: AC, AS playback, AS capture, DFU stub, HID)
-- UAC2 audio: playback IF1 (alt 1 = 24-bit, alt 2 = 16-bit), feedback endpoint (4-byte 16.16)
-- HID IF4: 64-byte vendor reports, 20 commands (ReadHardwareId, ReadFlash, ReadFloats, WriteDSP, WriteBiquad, SetVolume, SetMute, SetConfig, SetSource, etc.)
-- EEPROM state, DSP parameter storage, fault injection (serial console toggle)
-- All SET_INTERFACE transitions, volume/mute, sample rate switching work
+`start()`:
 
-### ISR Safety
-`tud_audio_rx_done_isr` runs in USB interrupt context. Must use `ESP_DRAM_LOGI` (not `ESP_LOGI`) with a `DRAM_ATTR` tag. ESP_LOGI acquires a mutex which aborts from ISR context.
+1. `find_matching_as_ifaces()` collects the alternate settings with the requested format, best first.
+2. Under `dev->stream_mutex`, it refuses a stream in the other direction (without `CONFIG_UAC2_ALLOW_DUPLEX`) or at another rate.
+3. For each candidate: `check_alt_usable()` (data endpoint `bInterval` 1, transfers within the HCD's 61-frame isochronous list, feedback for a fractional rate on an asynchronous endpoint), `stream_resources_alloc()` (ring buffer, URBs, feedback URB), `usb_host_interface_claim()`, sample rate, SET_INTERFACE, `stream_submit_urbs()`.
+4. A failure that belongs to the alternate setting (descriptor checks, packet size, an endpoint the HCD refuses) moves on to the next candidate. Any other failure ends the start.
 
-## Known Limitations
+The clock is set before SET_INTERFACE, as Linux snd-usb-audio does for UAC2. It is read back, and a mismatch is only logged.
 
-- Simultaneous TX+RX on ESP32-S3 is opt-in: `CONFIG_UAC2_ALLOW_DUPLEX` plus the custom FIFO split above (ESP-IDF 5.5+/6.x). Without it the driver rejects opposite-direction stream activation at runtime (the presets leave IN 128 bytes). The split lowers the largest playback endpoint from 600 to 360 bytes.
-- Fractional rates on asynchronous playback endpoints need explicit feedback; implicit feedback is not supported.
-- At most 8 streaming alt settings are kept, the first in descriptor order. An alt dropped for missing endpoints or a non-PCM format doesn't take a slot; a duplicate alt does until the final claim check drops it.
-- UAC2-only. UAC1 devices: run Espressif's `usb_host_uac` >= 1.5.1 alongside. Its connect callback also reports UAC2 interfaces, so the app opens only UAC1 interfaces from it (the AS interface's `bInterfaceProtocol` is 0; a VID/PID list can't separate a device with both kinds). 1.5.1 checks only the first AudioControl interface's bcdADC: it refuses every interface of a UAC2-first device (`ESP_ERR_NOT_SUPPORTED`, UAC1 ones behind it included) but would take a UAC2 AS interface behind a UAC1 AC one; 1.5.0 and older NULL-dereference in `uac_host_device_open()`'s cleanup on any refused device (esp-usb#650). A non-UAC2 device with an AudioStreaming interface gets an INFO line from `log_unused_audio_device()` (any UAC2 AS interface: no usable UAC2 function; otherwise UAC1 or the other protocol; USB-MIDI-only devices stay at debug); a UAC2 device with no usable AS interface gets one too. See `docs/TODO-uac1-coexistence.md`.
-- No HID host support in the driver (HID is separate — the simulator implements the device side)
-- `device_close()` releases the driver's interface handle but does NOT call `usb_host_device_close()`. The underlying USB device is released when all interfaces are closed.
-- Event callback must not block or call driver APIs (documented in header).
-- ESP-IDF bug #17707: `usb_host_interface_release()` can fail with ESP_ERR_INVALID_STATE. The driver retries every 20 ms until a timeout (2 s on stop/close).
+While the stream runs:
+
+- The playback callback takes whole sample frames from the ring buffer, sizes each packet and resubmits the URB. The capture callback stores the packets and resubmits.
+- The URB goes back to the bus before anything is logged or the application is called: a log line takes 3 ms of UART time. Skips, errors and drops are logged at most once per second.
+- A failed transfer halts its pipe, and the library returns the URBs behind it as CANCELED. The callbacks only retire them. `tend_streams()`, which the event pump runs after `usb_host_client_handle_events()`, clears the pipe and submits them again. The callback can't do it: the library flushes the pipe when it handles the error, and aborts if the pipe isn't halted then.
+- Every `UAC2_STALL_LOOK_MS` (100 ms), `tend_streams()` checks that each running stream has completed a data transfer. After `UAC2_STALL_LOOKS` (5) checks without one it reports `STREAM_ERROR`. The event pump waits in slices of that length while a stream runs.
+
+`stop()`:
+
+1. Set the state to IDLE under `state_lock`, so that callbacks retire their URBs.
+2. `stream_quiesce()` waits until no URB callback runs (`urb_cbs_running`). After 2 s it returns `ESP_ERR_TIMEOUT` with the resources kept and the state ERROR.
+3. It waits up to `UAC2_URB_DRAIN_MS` (URBs x packets + 82 ms) for `urbs_in_flight` to reach 0.
+   - An endpoint with a reported failure (`ep_failed`, `fb_ep_failed`) is halted, flushed and cleared.
+   - URBs still out without a reported failure get another `UAC2_LOST_URB_MS` (1000 ms), unless `tend_streams()` has already given up on the stream. Then `stop()` returns `ESP_ERR_TIMEOUT`: the controller lost the channel ([esp-usb#627](https://github.com/espressif/esp-usb/issues/627)), and only power-cycling the root port returns them.
+4. SET_INTERFACE(0), `usb_host_interface_release()`, a wait for `rw_users`, `stream_resources_free()`.
+
+`suspend()` and a failed `start()` use the same order. Reasons for it:
+
+- While completions are pending, `usb_host_interface_release()` refuses with `ESP_ERR_INVALID_STATE` on ESP-IDF older than 5.4.4 and 5.5.4 ([esp-idf#17707](https://github.com/espressif/esp-idf/issues/17707)), and sleeps 10 ticks (100 ms at 100 Hz) on newer versions and in `espressif/usb`. Releasing after the URBs are back avoids both. The driver still retries a refused release every 20 ms for up to 2 s.
+- The driver never halts a pipe while a URB executes: `_pipe_cmd_halt()` (still in `espressif/usb` 1.7.0) waits for the channel without a timeout, and a channel error doesn't wake it.
+- URBs drain before SET_INTERFACE(0), as on Linux, so the device keeps its endpoints while transfers are in flight.
+- Polling waits use `poll_delay()`, at least one tick: `pdMS_TO_TICKS(5)` is 0 at 100 Hz.
+
+### Packet size and feedback
+
+- The feedback request asks for the endpoint's `wMaxPacketSize`, because ESP-IDF rejects an isochronous IN request that isn't a multiple of it. 4 bytes are 16.16 (XMOS devices send this at Full Speed), 3 bytes are the USB specification's 10.14.
+- Playback follows the feedback at every rate, also at 48 kHz, where the miniDSP 2x4 HD reports 48.0009. The fraction is accumulated, and a packet gets one more sample when it overflows.
+- The nominal rate is used before the first report, and for a report more than 1 sample per frame away from it.
+- Without a feedback endpoint (adaptive and synchronous endpoints, which follow the host), `uac2_tx_next_nominal_samples()` sends the exact rate: nine packets of 44 samples and one of 45 per 10 ms at 44.1 kHz. An endpoint that declares no synchronization type counts as asynchronous.
+
+### Control transfers
+
+- `ctrl_request()` serializes them with `ctrl_mutex` and still holds it after success: the caller releases it after reading the response. `ctrl_request_no_data()`, `ctrl_get_cur()` and `ctrl_get_range()` release it themselves.
+- Class requests go to `ac_iface_num`, the AudioControl interface of the first UAC2 function. IN requests are sized to whole `bMaxPacketSize0` packets.
+- After a failed transfer, ESP-IDF 5.x refuses requests until its library task has cleared the pipe. The next request retries `ESP_ERR_INVALID_STATE` for up to `UAC2_EP0_RECOVERY_US` (50 ms).
+- A request that timed out can't be cancelled: ESP-IDF rejects a halt or flush on endpoint 0 and ignores `timeout_ms`. It is marked abandoned, and later requests return `ESP_ERR_INVALID_STATE` until it completes. `start()` returns such an error as it is (`ctrl_err_blocks_ep0()`).
+- If the device is closed meanwhile, the URB and the USB device handle become an orphan, released on the event task when the URB completes. Until then the device can't be reopened and the driver can't be uninstalled. Each device allocates its orphan node in advance.
+- ESP-IDF 5.x reports a control completion before it decrements the device's in-flight count, and asserts if the device is closed in between. `close_device_after_ctrl()` waits 10 ms first on ESP-IDF 5.x. `espressif/usb` 1.6.0 fixed the order.
+
+### Descriptor validation
+
+- `uac2_parse_config_descriptor()` rejects a configuration with a descriptor whose `bLength` is below 2 or runs past `wTotalLength`, or an INTERFACE or ENDPOINT descriptor shorter than 9 or 7 bytes. ESP-IDF's own walk in `usb_host_interface_claim()` doesn't check these.
+- It reads the streaming interfaces of the first UAC2 function only: those in its IAD, or those before a second UAC2 AudioControl interface.
+- It takes the first `bNumEndpoints` endpoint descriptors of an alternate setting, and its first AS_GENERAL and FORMAT_TYPE descriptors, as Linux does.
+- It drops alternate settings without their declared endpoints, without a Type I format descriptor, with a `bSubslotSize` of 0 or above 4, or whose `bmFormats` lacks the PCM bit. A `bmFormats` of 0 counts as PCM.
+- It keeps only those for which ESP-IDF's `usb_parse_interface_descriptor()` and `usb_parse_endpoint_descriptor_by_index()` return the same interface and endpoints. Duplicate or misordered descriptors could otherwise make ESP-IDF claim other endpoints than the ones checked. A duplicate takes one of the 8 places until this check.
+
+### Thread safety
+
+| Object | Protects or counts |
+|---|---|
+| Lifecycle mutex (static, never deleted) | Install, uninstall, open and close. A second uninstall returns `ESP_ERR_INVALID_STATE` |
+| `api_mutex`, per interface | One API call at a time |
+| `iface->closing` | Rejects new calls during `close()` |
+| `iface->state_lock`, spinlock | `iface->state`. Callbacks check it before they resubmit |
+| `dev->stream_mutex` | `start()`, `resume()` and the check-and-set in `set_sample_rate()`, so that the direction and shared-clock checks hold across interfaces |
+| `ctrl_mutex` | Control transfers |
+| `io_users` | References to an interface from API calls and the disconnect handler. Taken under `s_uac2_lock`. `close()` unlinks the interface only at 0 |
+| `rw_users` | Tasks inside `write()`, `read()` or `get_buffer_status()`. The ring buffer is deleted only at 0 |
+| `urbs_in_flight`, `fb_in_flight` | Submitted URBs, and whether the feedback URB is one of them |
+| `urb_cbs_running` | URB callbacks, and `tend_stream()` |
+| `consecutive_errors`, `fb_consecutive_errors` | Failures in a row, apart for data and feedback, so that a working feedback endpoint can't hide a dead data endpoint. A skipped feedback packet doesn't count |
+| `fb_value` | The last feedback value |
+| `first_frame_us` | Start time, written once per start |
+| `tx_done_pending` | Limits `TX_DONE` to one event per write |
+
+With `CONFIG_UAC2_STOP_STREAMS_ON_RESTART`, `install()` registers `stop_streams_on_restart()` as a shutdown handler. It stops each started or suspended stream under its `api_mutex`. It does nothing when `esp_restart()` runs on the task that pumps events, because transfers complete there.
 
 ## Related Projects
 
-- `~/code/minidsp-open` — primary consumer. Integrates this driver via Rust FFI (`app-esp32/src/usb_audio.rs`) for measurement sweep playback (`POST /devices/{id}/play`). See `docs/ref-playback.md` and `docs/TODO1-esp32-usb-audio.md` there.
-- `~/code/open-sub-optimizer` — calls minidsp-open's `POST /play` API. Doesn't interact with this driver directly.
-- Espressif `usb_host_uac` (github.com/espressif/esp-usb): UAC1 host driver this architecture forks (v1.4.0 source in `ref/`).
-
-## Building
-
-Requires ESP-IDF v5.4+ (`~/esp/esp-idf` is v5.4). On ESP-IDF 6.x the USB Host Library is the `espressif/usb` managed component; the component manifest pulls it in automatically (hardware-tested on the miniDSP with v6.1 and v6.0.3). Activate v5.4 with:
-```bash
-export PATH="/opt/homebrew/bin:$PATH" && . ~/esp/esp-idf/export.sh
-```
-
-Build host: `idf.py build` (from repo root)
-Build simulator: `cd simulators/minidsp-2x4hd && idf.py build`
-Flash: `idf.py -p /dev/cu.usbmodem<SERIAL> flash`
-
-Serial ports: look for VID 0x1A86 (CH340 UART bridge) in `list_serial_ports`. The right-side USB-C on each DevKitC-1 is the UART port. The left-side is USB OTG (used for device-to-device connection).
+- `~/code/minidsp-open` ([GitHub](https://github.com/Averyy/minidsp-open)): the main user of this driver, through hand-written Rust FFI in `app-esp32/src/usb_audio.rs`. It plays measurement sweeps with `POST /devices/{id}/play`. See `docs/ref-playback.md` and `docs/TODO1-esp32-usb-audio.md` there.
+- Espressif's `usb_host_uac` ([esp-usb](https://github.com/espressif/esp-usb)): the UAC1 host driver whose architecture this one follows. `ref/espressif-uac1/` holds its v1.4.0 source.

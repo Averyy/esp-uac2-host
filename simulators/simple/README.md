@@ -1,95 +1,50 @@
-# UAC2 Test Device — miniDSP 2x4 HD Simulator
+# Simple UAC2 device simulator
 
-ESP32-S3 firmware that presents as a UAC2 audio device, mimicking the miniDSP 2x4 HD's descriptor layout and control request behavior. Used to test the `esp-uac2-host` driver without needing the real hardware.
+ESP32-S3 firmware (TinyUSB) for a minimal UAC2 playback device, modeled on the playback path of a miniDSP 2x4 HD. Use it to test the driver between two boards without audio hardware. The [miniDSP 2x4 HD simulator](../minidsp-2x4hd/README.md) adds 16-bit audio, HID and fault injection.
 
-## What it does
+## Device
 
-- Presents UAC2 descriptors matching the miniDSP 2x4 HD topology:
-  - Clock Source ID=41 (internal programmable)
-  - Clock Selector ID=40 (1 input from source 41)
-  - Input Terminal ID=2 (USB Streaming, 2ch stereo)
-  - Feature Unit ID=10 (mute + volume, master + 2ch)
-  - Output Terminal ID=20 (Speaker)
-- Playback endpoint: EP 0x01 OUT, async isochronous, MPS=294, 24-bit/2ch
-- Feedback endpoint: EP 0x81 IN, MPS=4, interval=4 (every 8ms)
-- Responds to UAC2 CUR/RANGE requests:
-  - Sample rate GET/SET on Clock Source (supports 44.1kHz, 48kHz)
-  - Clock validity
-  - Clock selector input selection
-  - Mute GET/SET on all channels
-  - Volume GET/SET with range (-90dB to 0dB, 1dB steps)
-- Accepts isochronous audio data and logs frame count/byte totals
-- Sends feedback at the configured sample rate
+| | Simulator | Real miniDSP 2x4 HD |
+|---|---|---|
+| VID, PID | 0x2752, 0x9999 | 0x2752, 0x0011 |
+| Sample rates | 44.1 and 48 kHz | The same |
+| Playback | Alternate setting 1: stereo, 24 bits in 3-byte slots, endpoint 0x01, asynchronous, 294 bytes | The same, and alternate setting 2 with 16 bits |
+| Feedback | Endpoint 0x81, 4 bytes, `bInterval` 4 (every 8 ms). Reports the nominal rate as 3-byte 10.14 | Reports its own clock as 4-byte 16.16 |
+| Volume | -90 to 0 dB in 1 dB steps | -127 to 0 dB in 1 dB steps |
+| Capture | None | Interface 2: stereo, 24 bits, endpoint 0x82 |
+| DFU, HID | None | Interfaces 3 and 4 |
 
-## Hardware
-
-Requires an ESP32-S3 board (same as the host). Uses the left USB-C port (OTG) for the USB device connection and the right USB-C port (UART) for power and serial monitoring.
+- Entities: clock source 41 (internal, programmable), clock selector 40 with source 41 as its only input, input terminal 2 (USB streaming, stereo), feature unit 10 (mute and volume for the master and 2 channels), output terminal 20 (speaker).
+- It answers CUR and RANGE requests for the sample rate, clock validity, clock selector, mute and volume.
+- It logs the number of frames and bytes it received.
 
 ## Building
+
+CI builds it with ESP-IDF 5.4. `PORT` is the board's UART port.
 
 ```sh
 cd simulators/simple
 idf.py set-target esp32s3
 idf.py build
-idf.py -p /dev/cu.usbmodem* flash monitor
+idf.py -p PORT flash monitor
 ```
 
-## Wiring Diagram
+## Wiring
 
-Three USB-C cables connect two ESP32-S3-DevKitC-1 boards to each other and to a Mac/PC.
+Both simulators need two ESP32-S3-DevKitC-1 boards and three USB-C cables. On each board, the right connector is the UART (CH340, VID 0x1A86) for power, flashing and the log. The left one is the USB OTG port (GPIO 19 and 20).
 
-```
-                        Mac / PC
-                 ┌─────────────────────┐
-                 │                     │
-                 │  USB-A    USB-A     │
-                 └───┬─────────┬───────┘
-          Cable 1    │         │    Cable 2
-       (flash/serial)│         │(flash/serial)
-                     │         │
-                     ▼         ▼
-              RIGHT port    RIGHT port
-              (UART/CH340)  (UART/CH340)
-            ┌──────────┐  ┌──────────┐
-            │          │  │          │
-            │   HOST   │  │SIMULATOR │
-            │  ESP32   │  │  ESP32   │
-            │          │  │          │
-            └──────────┘  └──────────┘
-              LEFT port     LEFT port
-              (USB OTG)     (USB OTG)
-                  │             │
-                  └──────┬──────┘
-                         │
-                      Cable 3
-                   (USB audio data)
-```
+| Cable | From | To |
+|---|---|---|
+| 1 | Computer | Host board, right connector |
+| 2 | Computer | Simulator board, right connector |
+| 3 | Host board, left connector | Simulator board, left connector |
 
-**Cable 1:** Mac/PC USB port  -->  Host ESP32 **RIGHT** port (UART)
-**Cable 2:** Mac/PC USB port  -->  Simulator ESP32 **RIGHT** port (UART)
-**Cable 3:** Host ESP32 **LEFT** port (OTG)  <-->  Simulator ESP32 **LEFT** port (OTG)
+## Testing the driver
 
-**Port identification (each board has two USB-C ports):**
-- **RIGHT port** = CH340 UART bridge (VID `0x1A86`). For flashing firmware and serial monitor.
-- **LEFT port** = ESP32-S3 native USB on GPIO 19/20. For USB OTG data (host ↔ device).
+1. Flash this firmware to the simulator board.
+2. Flash the [test harness](../../README.md#building) to the host board, and connect cable 3.
+3. Watch the host board's log. It enumerates the device, queries the clock and runs its tests. While it streams, it logs "N sec" every second.
 
-## Testing with the host driver
+## Changing the firmware
 
-1. Flash this firmware to the "device" ESP32-S3
-2. Flash the main `esp-uac2-host` firmware to the "host" ESP32-S3
-3. Connect both boards' UART ports to the Mac (for power + serial)
-4. Connect a USB-C cable between both boards' OTG ports (left side)
-5. Monitor the host board's serial output — it should enumerate the device, query clocks, start streaming, and log "N sec" every second ("Stream stopped after N sec" at the end)
-
-## Differences from real miniDSP 2x4 HD
-
-| Feature | Simulator | Real miniDSP |
-|---------|-----------|-------------|
-| PID | 0x9999 | 0x0011 |
-| VID | 0x2752 (same) | 0x2752 |
-| Sample rates | 44.1k, 48k | 44.1k, 48k |
-| Alt settings | Alt 1 (24-bit) | Alt 1 (24-bit), Alt 2 (16-bit) |
-| Capture interface | Not present | IF2, 2ch 24-bit, EP 0x82 IN |
-| DFU interface | Not present | IF3, runtime mode |
-| HID interface | Not present | IF4, 64-byte reports |
-| Feedback | Software-generated at configured rate | Hardware PLL-based |
+`tud_audio_rx_done_isr()` runs in the USB interrupt, in both simulators. Log there with `ESP_DRAM_LOGI` and a `DRAM_ATTR` tag. `ESP_LOGI` takes a lock and aborts.
