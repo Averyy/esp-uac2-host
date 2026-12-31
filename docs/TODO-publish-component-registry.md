@@ -9,7 +9,7 @@ How to release a version of [`averyy/usb_host_uac2`](https://components.espressi
    - `UAC2_HOST_VER_MAJOR`, `UAC2_HOST_VER_MINOR` and `UAC2_HOST_VER_PATCH` in `components/usb_host_uac2/include/usb/uac2_host.h`
    - `PROJECT_VER` in the root `CMakeLists.txt`
    - `components/usb_host_uac2/examples/basic_playback/main/idf_component.yml`, which the registry's copy of the example uses
-   - the documents. Search them for the last version: `git grep -nF "0.3.0" -- '*.md' llms.txt`
+   - the documents. Search them for the last version: `git grep -nF "0.3.1" -- '*.md' llms.txt`
 2. Give the "Unreleased" section in `components/usb_host_uac2/CHANGELOG.md` the version and date. What existing callers must change goes under "Breaking Changes".
 3. Commit, push to `main`, and wait for CI.
 4. Tag and release. `NOTES` is a file with the version's CHANGELOG section:

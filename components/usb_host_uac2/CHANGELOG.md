@@ -6,6 +6,12 @@ Short names stand for the full ones: `start()` for `uac2_host_device_start()`, `
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-31
+
+### Fixed
+
+- `uac2_host_device_stop()`, `uac2_host_device_suspend()` and closing a stream sometimes failed with `ESP_ERR_TIMEOUT` ("URB callback still running after 2000 ms") after a few milliseconds, although the transfers were fine: about 1 stop in 500 with minidsp-open. The driver looked at the number of running callbacks twice, and the next transfer's callback could start in between.
+
 ### Documentation
 
 - With WiFi running, set `task_priority` to 24 (`configMAX_PRIORITIES - 1`). Below that, a busy network can cause gaps of 3 to 6 ms in playback.

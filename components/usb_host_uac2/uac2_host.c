@@ -575,11 +575,11 @@ static esp_err_t wait_for_urbs_quiesced(uac2_iface_t *iface, uint32_t timeout_ms
                                         const char *stage, bool set_error_state)
 {
     TickType_t start = xTaskGetTickCount();
-    while ((atomic_load(&iface->urbs_in_flight) > 0 || atomic_load(&iface->urb_cbs_running) > 0) &&
-           (xTaskGetTickCount() - start) < pdMS_TO_TICKS(timeout_ms)) {
-        poll_delay();
-    }
-    if (atomic_load(&iface->urbs_in_flight) > 0 || atomic_load(&iface->urb_cbs_running) > 0) {
+    while (atomic_load(&iface->urbs_in_flight) > 0 || atomic_load(&iface->urb_cbs_running) > 0) {
+        if ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(timeout_ms)) {
+            poll_delay();
+            continue;
+        }
         ESP_LOGE(TAG, "%s: %d URBs still in-flight (%d callbacks running) after %" PRIu32 "ms — retaining resources",
                  stage, atomic_load(&iface->urbs_in_flight), atomic_load(&iface->urb_cbs_running), timeout_ms);
         if (set_error_state) {
@@ -2095,13 +2095,15 @@ static esp_err_t stream_quiesce(uac2_iface_t *iface, const char *stage)
 
     // A callback that found the stream ACTIVE before the state change may
     // still resubmit. Once none is running, none can, so every URB still out
-    // was submitted before the drain starts
+    // was submitted before the drain starts. Don't read the count again after
+    // that: the next URB's callback may be running by then, and it does no harm
     TickType_t start = xTaskGetTickCount();
-    while (atomic_load(&iface->urb_cbs_running) > 0 &&
-           (xTaskGetTickCount() - start) < pdMS_TO_TICKS(2000)) {
-        poll_delay();
-    }
-    if (atomic_load(&iface->urb_cbs_running) > 0 && !atomic_load(&dev->gone)) {
+    while (atomic_load(&iface->urb_cbs_running) > 0) {
+        if ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(2000)) {
+            poll_delay();
+            continue;
+        }
+        if (atomic_load(&dev->gone)) break;
         // Its resubmit could still come: a halt could catch it executing, and
         // after alt 0 it would go to an endpoint the device no longer has
         ESP_LOGE(TAG, "%s: URB callback still running after 2000 ms — retaining resources", stage);

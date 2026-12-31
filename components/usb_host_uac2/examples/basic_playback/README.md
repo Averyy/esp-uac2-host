@@ -26,7 +26,7 @@ Run on hardware with a miniDSP 2x4 HD (3-byte slots). The 4-byte layout was not 
 Create a project from the published example:
 
 ```sh
-idf.py create-project-from-example "averyy/usb_host_uac2^0.3.0:basic_playback"
+idf.py create-project-from-example "averyy/usb_host_uac2^0.3.1:basic_playback"
 cd basic_playback
 ```
 

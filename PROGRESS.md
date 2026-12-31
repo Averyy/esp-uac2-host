@@ -1,6 +1,6 @@
 # Progress
 
-What was tested, what is open, and measurements that still matter, as of 2026-12-29 (version 0.3.0). For the changes per version read the [CHANGELOG](components/usb_host_uac2/CHANGELOG.md), for limits and known issues the [component README](components/usb_host_uac2/README.md#limits).
+What was tested, what is open, and measurements that still matter, as of 2026-12-31 (version 0.3.1). For the changes per version read the [CHANGELOG](components/usb_host_uac2/CHANGELOG.md), for limits and known issues the [component README](components/usb_host_uac2/README.md#limits).
 
 ## Status
 
@@ -10,10 +10,11 @@ What was tested, what is open, and measurements that still matter, as of 2026-12
 
 ## Tested on hardware
 
-All runs used one device, a miniDSP 2x4 HD (XMOS firmware 1.85; DSP firmware 2.0 in the runs of 0.3.0), on an ESP32-S3-DevKitC-1. "Audible" means recorded with a UMIK-1 measurement microphone.
+All runs used one device, a miniDSP 2x4 HD (XMOS firmware 1.85, 1.86 in the runs of 0.3.1; DSP firmware 2.0 since 0.3.0), on an ESP32-S3-DevKitC-1. "Audible" means recorded with a UMIK-1 measurement microphone.
 
 | Version, date | Build | Result |
 |---|---|---|
+| 0.3.1, 2026-12-31 | minidsp-open, ESP-IDF 6.0.3, `espressif/usb` 1.7.0 | False timeout at a stop, with the moment in which it can happen stretched to 12 ms: 7 of 8 stops with the code of 0.3.0, 0 of 20 with 0.3.1. The Linux tests can't show it, because they run on one core |
 | 0.3.0, 2026-12-28 | Harness, smoke profile, ESP-IDF 5.4.0, 44.1 and 48 kHz | Every test passes, no missed frame. Every tone audible from start to end, 27 to 42 dB over the room |
 | 0.3.0, 2026-12-28 | Harness, duplex profile, ESP-IDF 6.0.3, `espressif/usb` 1.7.0 | Every test passes, every tone audible. 30 s of playback with capture missed 11 frames in the first second and none after it |
 | 0.3.0, 2026-12-28 | `basic_playback`, ESP-IDF 6.0.3 | 24 bits in 3-byte slots, steady tone, no warnings. Cable pulled twice during playback: streaming again within 0.2 s of the replug |

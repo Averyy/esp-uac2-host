@@ -1,8 +1,8 @@
 # esp-uac2-host
 
-> USB Audio Class 2.0 (UAC2) host driver for the ESP32-S3: the ESP-IDF component `averyy/usb_host_uac2`, written in C. It plays audio to and records audio from USB DACs, audio interfaces and miniDSP processors. Version 0.3.0, released 2026-12-28.
+> USB Audio Class 2.0 (UAC2) host driver for the ESP32-S3: the ESP-IDF component `averyy/usb_host_uac2`, written in C. It plays audio to and records audio from USB DACs, audio interfaces and miniDSP processors. Version 0.3.1, released 2026-12-31.
 
-This file is the API reference for 0.3.0 and describes the driver's internals. For a complete playback program, start with the component README.
+This file is the API reference for 0.3.1 and describes the driver's internals. For a complete playback program, start with the component README.
 
 - [Component README](components/usb_host_uac2/README.md): tested hardware, install, example program, buffers, recovery, priorities, options, upgrading from 0.2.0, limits, known issues
 - [uac2_host.h](components/usb_host_uac2/include/usb/uac2_host.h) and [uac2_desc.h](components/usb_host_uac2/include/usb/uac2_desc.h): public headers
@@ -15,7 +15,7 @@ This file is the API reference for 0.3.0 and describes the driver's internals. F
 ## Setup
 
 - Chip: ESP32-S3, Full Speed USB. ESP-IDF 5.4 or newer. On ESP-IDF 6.x the manifest adds `espressif/usb` 1.6.0 or newer.
-- Install: `idf.py add-dependency "averyy/usb_host_uac2^0.3.0"`. Include `usb/uac2_host.h`, which includes `usb/usb_host.h` and `usb/uac2_desc.h`.
+- Install: `idf.py add-dependency "averyy/usb_host_uac2^0.3.1"`. Include `usb/uac2_host.h`, which includes `usb/usb_host.h` and `usb/uac2_desc.h`.
 - `sdkconfig.defaults` for playback:
 
 ```
