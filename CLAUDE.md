@@ -9,7 +9,6 @@ USB Audio Class 2.0 host driver for ESP32-S3. ESP-IDF component (C). Streams aud
 ## Related Projects
 
 - **minidsp-open** (`~/code/minidsp-open`): primary consumer, via Rust FFI (`app-esp32/src/usb_audio.rs`). Since minidsp-open 96d0538 (2026-10-29) it takes the driver from the registry, `averyy/usb_host_uac2` pinned to one exact version in `app-esp32/Cargo.toml`; a release reaches it by bumping that pin (refreshes `app-esp32/components_esp32s3.lock`). To build it against this working copy: `ESP_UAC2_HOST_PATH="$HOME/code/esp-uac2-host/components/usb_host_uac2" tools/esp-cargo build --release` (`tools/esp-cargo` also carries the rebuild-tracking globs). Its FFI declarations are hand-written and must match `uac2_host.h` (checked 2026-10-29: in sync; it never calls `get_info`). It plays 48 kHz only, never captures, keeps the PERIODIC_OUT FIFO bias, and reads miniDSP level meters over HID (`GET /api/1/devices/master/levels`, refused during playback). Docs there: `docs/ref-playback.md`, `docs/TODO1-esp32-usb-audio.md`, `docs/TODO2-usb-audio-consumer-bugs.md`.
-- **open-sub-optimizer** (`~/code/open-sub-optimizer`): calls minidsp-open's `POST /play`; doesn't touch this driver.
 - **Espressif `usb_host_uac`** (esp-usb, Apache-2.0): UAC1 driver whose architecture this forks. `ref/espressif-uac1/` is its v1.4.0 source (mislabelled v1.3.3); upstream v1.5.0 fixes were reviewed for v0.1.3.
 - **USBX** (MIT) and **CherryUSB** (Apache-2.0): UAC2 struct references used during development.
 
