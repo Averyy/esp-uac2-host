@@ -4,13 +4,14 @@ on:
   push:
     branches:
       - main
-      - master
+    paths-ignore: ['**.md', 'docs/**', llms.txt, LICENSE]
   pull_request:
+    paths-ignore: ['**.md', 'docs/**', llms.txt, LICENSE]
   workflow_dispatch:
 
 jobs:
   build:
-    name: ${{ matrix.name }} (IDF ${{ matrix.idf }})
+    name: ${{ matrix.name }} (${{ matrix.target }}, IDF ${{ matrix.idf }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -21,6 +22,32 @@ jobs:
           - name: root-project
             path: .
             idf: v5.4
+            target: esp32s3
+          - name: root-project
+            path: .
+            idf: v6.1
+            target: esp32p4
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build ${{ matrix.name }}
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: ${{ matrix.idf }}
+          target: ${{ matrix.target }}
+          path: ${{ matrix.path }}
+          command: idf.py build
+
+  build-by-hand:
+    name: ${{ matrix.name }} (${{ matrix.target || 'esp32s3' }}, IDF ${{ matrix.idf }})
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - name: root-project
             path: .
             idf: v6.1
@@ -39,16 +66,12 @@ jobs:
             command: idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.duplex.defaults" build
           # ESP32-P4 (High Speed controller). Its v3.x chips need a newer
           # ESP-IDF than 5.4.0
-          - name: root-project-esp32p4
-            path: .
-            idf: v6.1
-            target: esp32p4
-          - name: root-project-esp32p4-duplex
+          - name: root-project-duplex
             path: .
             idf: v6.1
             target: esp32p4
             command: idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.duplex.defaults" build
-          - name: basic-playback-example-esp32p4
+          - name: basic-playback-example
             path: components/usb_host_uac2/examples/basic_playback
             idf: v6.1
             target: esp32p4
