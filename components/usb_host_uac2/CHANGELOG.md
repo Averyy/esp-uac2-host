@@ -6,6 +6,33 @@ Short names stand for the full ones: `start()` for `uac2_host_device_start()`, `
 
 ## [Unreleased]
 
+### Added
+
+- ESP32-P4 and High Speed (480 Mbit/s): `esp32p4` is a supported target, with ESP-IDF 6.x. Tested with a miniDSP 2x4 HD from 44.1 to 192 kHz, playback and capture at once. Devices that only do Full Speed work on the same port.
+- At High Speed, data endpoints with a `bInterval` of 1 to 6. `CONFIG_UAC2_NUM_PACKETS_PER_URB` stands for milliseconds at both speeds.
+- `CONFIG_UAC2_USB_ISR_IN_IRAM`, on by default on the ESP32-P4: runs the USB interrupt handler from RAM and compiles it with `-O2`. From flash it is sometimes too late for High Speed, and packets get lost ([esp-usb#654](https://github.com/espressif/esp-usb/issues/654)). The log then has a warning.
+- `CONFIG_UAC2_USB_START_GUARD`, on by default: keeps isochronous and interrupt transfers from starting at a USB frame boundary, where the controller can fail without an error. On the ESP32-S3 the endpoint stopped ([esp-usb#627](https://github.com/espressif/esp-usb/issues/627)), on the ESP32-P4 at High Speed all of USB. [Details](https://github.com/Averyy/esp-uac2-host/blob/main/docs/bug-usb-channel-start.md)
+- When there is no memory for the ring buffer, the log names its size and the largest free block.
+
+### Changed
+
+- On ESP-IDF 6.x the driver needs `espressif/usb` 1.7.0 or newer. Versions before 1.6.1 can crash when a device is unplugged ([esp-usb#635](https://github.com/espressif/esp-usb/issues/635)), and only 1.7.0 can run its interrupt handler from RAM.
+- The driver has its own ring buffer. ESP-IDF's blocks interrupts while it copies, so a large `write()` could cost a packet at High Speed. `read()` now also returns up to `size` bytes where the buffer wraps.
+- `get_feedback()` counts samples per 1 ms at both speeds. Full Speed values stay the same.
+- `ep_max_packet_size` in `uac2_host_stream_info_t` and `uac2_host_dev_alt_param_t` is the packet size in bytes, without the transaction count that High Speed devices put into bits 11 and 12 of `wMaxPacketSize`.
+- `CONFIG_UAC2_ALLOW_DUPLEX` matters only on the ESP32-S3.
+- `write()` on a capture handle and `read()` on a playback handle return `ESP_ERR_INVALID_ARG`. They accepted the data or took it from the wrong stream.
+
+### Fixed
+
+- `write()` and `read()` return at once when the stream ends with an error, the device is unplugged, or `stop()` or `suspend()` fails. A waiting call only returned at its timeout.
+- `missed_frames` stopped counting in a stream that had run for 25 days.
+- Every 16th time a device was connected since `usb_host_install()`, playback sent nothing and ended with a stream error, and `stop()` returned `ESP_ERR_TIMEOUT`. The USB controller sends no playback packets to an address that is a multiple of 16 if the endpoint's maximum packet size is above 64 bytes (ESP32-S3) or 256 bytes (ESP32-P4). `CONFIG_UAC2_USB_ADDRESS_GUARD`, on by default, makes ESP-IDF skip these addresses. [Details](https://github.com/Averyy/esp-uac2-host/blob/main/docs/bug-usb-address-16.md)
+
+### Documentation
+
+- New in the README: options and measured delay for low latency, and a known issue that freezes a miniDSP 2x4 HD when it moves from a High Speed host above 48 kHz to a Full Speed host.
+
 ## [0.3.1] - 2026-12-31
 
 ### Fixed
@@ -17,20 +44,6 @@ Short names stand for the full ones: `start()` for `uac2_host_device_start()`, `
 - With WiFi running, set `task_priority` to 24 (`configMAX_PRIORITIES - 1`). Below that, a busy network can cause gaps of 3 to 6 ms in playback.
 - `CONFIG_USB_HOST_CLIENT_EVENT_HANDLING_ALL_CLIENTS` of `espressif/usb` 1.7.0 is not supported. Since 0.3.0, the driver doesn't compile with it.
 - The README has a complete playback program and a section on upgrading from 0.2.0.
-
-## [Unreleased]
-
-### Added
-
-- **ESP32-P4 and High Speed (experimental).** `esp32p4` is a supported target. High Speed devices get one packet per 2^(bInterval-1) microframes of 125 us (data endpoints with bInterval 1 to 6), packet sizes per service interval, and feedback reported per microframe scaled to the data packet. URBs cover the same time as at Full Speed (`CONFIG_UAC2_NUM_PACKETS_PER_URB` ms: 24 packets per URB at bInterval 1). Full Speed devices on the P4's High Speed port run as on the S3. Built and run on an ESP32-P4 (ESP-IDF 6.1) and tested against a simulated High Speed device; not yet verified with real audio hardware.
-- A one-time warning when packets are skipped at High Speed, naming the likely cause (the USB Host interrupt handler running from flash, esp-usb#654) and its fixes.
-
-### Changed
-
-- On ESP-IDF 6.x the driver needs `espressif/usb` 1.6.1 or newer: 1.6.1 stops an HCD assert when a channel error arrives while an unplugged device's pipes are flushed, seen on the ESP32-P4 with a UAC device (esp-usb#635).
-- `uac2_host_device_get_feedback()` reports samples per 1 ms at either speed (a High Speed device's per-microframe value times 8). Full Speed values are unchanged.
-- `uac2_host_stream_info_t.ep_max_packet_size` is the data endpoint's packet size in bytes (`wMaxPacketSize` bits 0-10). High-bandwidth endpoints run with one transaction per microframe, as the USB Host Library programs no extra ones.
-- The playback/capture guard (`CONFIG_UAC2_ALLOW_DUPLEX`) applies to the ESP32-S3 only; the P4's High Speed controller has FIFO room for both directions.
 
 ## [0.3.0] - 2026-12-28
 

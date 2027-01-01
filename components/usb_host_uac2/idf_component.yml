@@ -1,5 +1,5 @@
 version: "0.3.1"
-description: "USB Audio Class 2.0 (UAC2) host driver for ESP32-S3: playback and capture with USB DACs, audio interfaces and miniDSP processors"
+description: "USB Audio Class 2.0 (UAC2) host driver for ESP32-S3 and ESP32-P4: playback and capture with USB DACs, audio interfaces and miniDSP processors"
 url: "https://github.com/Averyy/esp-uac2-host"
 repository: "https://github.com/Averyy/esp-uac2-host.git"
 repository_info:
@@ -22,9 +22,10 @@ dependencies:
   # device right after a control request cannot trip usbh_dev_close()'s assert.
   # 1.6.1 stops the HCD from asserting on a channel error that arrives while
   # an unplugged device's pipes are being flushed (seen on the ESP32-P4 with a
-  # UAC device, esp-usb#635).
+  # UAC device, esp-usb#635). 1.7.0 can keep its interrupt handler in RAM,
+  # which High Speed needs (esp-usb#654).
   espressif/usb:
-    version: "^1.6.1"
+    version: "^1.7.0"
     rules:
       - if: "idf_version >=6.0"
 targets:

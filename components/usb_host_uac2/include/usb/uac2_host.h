@@ -6,7 +6,7 @@
 
 /**
  * @file uac2_host.h
- * @brief USB Audio Class 2.0 host driver for ESP32-S3
+ * @brief USB Audio Class 2.0 host driver for ESP32-S3 and ESP32-P4
  *
  * Espressif-pattern class driver: install/uninstall lifecycle with internal
  * device discovery. Provides clock control, volume/mute, and isochronous
@@ -90,8 +90,9 @@ extern "C" {
 // ESP32-P4 high-speed controller (4 KB FIFO, 896 lines usable): the
 //   PERIODIC_OUT bias splits it RX 131 / PTX 701 / NPTX 64 lines (espressif/usb
 //   1.6.0, read on a P4), so iso OUT <= 2804, IN <= 516, control OUT <= 256,
-//   and playback and capture run together with the presets. Its full-speed controller has the S3's FIFO size; there the HCD
-//   refuses whichever endpoint does not fit.
+//   and playback and capture run together with the presets. Its full-speed
+//   controller has the S3's FIFO size; there the HCD refuses whichever endpoint
+//   does not fit.
 
 /**
  * @brief Flag that starts the stream in a suspended state.
@@ -113,8 +114,12 @@ extern "C" {
  * select another alternate setting of the interface just before the stream's
  * own, and the device starts with an empty buffer. The miniDSP 2x4 HD needs it.
  *
- * Costs one control request, and may interrupt a capture stream running on the
- * same device. If the device refuses the request, the stream starts without the
+ * For devices at full speed. At high speed the 2x4 HD starts more evenly without
+ * it: the delay varied by 0.16 ms, with the flag by 1.5 ms.
+ *
+ * Costs one control request. A capture stream running on the same 2x4 HD loses
+ * nothing, but carries about 1 ms of loud noise at that moment (its outputs
+ * don't). If the device refuses the request, the stream starts without the
  * reset and a warning is logged. Does nothing if the driver can use only one
  * alternate setting of the interface.
  */
@@ -247,7 +252,7 @@ typedef struct {
     uint8_t  channels;                 /**< Number of channels */
     uint8_t  bit_resolution;           /**< Bits per sample */
     uint8_t  sub_slot_size;            /**< Bytes per sample slot */
-    uint16_t ep_max_packet_size;       /**< Endpoint max packet size */
+    uint16_t ep_max_packet_size;       /**< Endpoint max packet size in bytes */
     uint8_t  ep_addr;                  /**< Endpoint address */
     uint8_t  fb_ep_addr;              /**< Feedback endpoint address (0 if none) */
 } uac2_host_dev_alt_param_t;
@@ -555,6 +560,7 @@ esp_err_t uac2_host_device_resume(uac2_host_device_handle_t dev);
  * The data is queued whole, so a write larger than the ring buffer returns
  * ESP_ERR_INVALID_SIZE. It may end inside a sample frame: the driver sends
  * whole frames only and keeps the rest until the next write completes it.
+ * Returns ESP_ERR_INVALID_ARG for a capture handle.
  *
  * @note This function takes a lightweight runtime reference to the handle.
  *       It returns `ESP_ERR_INVALID_STATE` if the stream is not active or if
@@ -565,7 +571,8 @@ esp_err_t uac2_host_device_write(uac2_host_device_handle_t dev,
                                  uint32_t timeout_ms);
 
 /**
- * Read audio data from the capture ring buffer.
+ * Read audio data from the capture ring buffer: between 1 and size bytes.
+ * Returns ESP_ERR_INVALID_ARG for a playback handle.
  *
  * @note This function takes a lightweight runtime reference to the handle.
  *       It returns `ESP_ERR_INVALID_STATE` if the stream is not active or if

@@ -20,7 +20,7 @@ ESP32-S3 firmware (TinyUSB) for a minimal UAC2 playback device, modeled on the p
 
 ## Building
 
-CI builds it with ESP-IDF 5.4. `PORT` is the board's UART port.
+The Build workflow, started by hand, builds it with ESP-IDF 5.4. `PORT` is the board's UART port.
 
 ```sh
 cd simulators/simple

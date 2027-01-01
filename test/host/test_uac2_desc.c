@@ -106,6 +106,22 @@ static void test_real_device(void)
     CHECK(cap && cap->ep_addr == 0x82 && cap->ep_max_packet_size == 294 && cap->fb_ep_addr == 0);
 }
 
+static void test_real_device_high_speed(void)
+{
+    uac2_device_info_t info;
+    CHECK(parse("captured miniDSP 2x4 HD at High Speed", minidsp_2x4hd_hs_config1_desc,
+                sizeof(minidsp_2x4hd_hs_config1_desc), &info));
+    CHECK(info.num_as_ifaces == 3);
+
+    const uac2_as_iface_t *pb24 = find_alt(&info, 1, 1);
+    CHECK(pb24 && pb24->ep_max_packet_size == 200 && pb24->sub_slot_size == 4 &&
+          pb24->bit_resolution == 24 && pb24->nr_channels == 2 && pb24->fb_ep_addr == 0x81);
+
+    const uac2_as_iface_t *cap = find_alt(&info, 2, 1);
+    CHECK(cap && cap->ep_max_packet_size == 400 && cap->sub_slot_size == 4 &&
+          cap->bit_resolution == 24 && cap->nr_channels == 4 && cap->fb_ep_addr == 0);
+}
+
 static void test_zero_length_descriptor(void)
 {
     // A bLength of 0 makes ESP-IDF's descriptor walk loop forever
@@ -450,6 +466,7 @@ static void test_uac1_only_device_rejected(void)
 int main(void)
 {
     test_real_device();
+    test_real_device_high_speed();
     test_zero_length_descriptor();
     test_short_standard_descriptors();
     test_overrunning_descriptor();

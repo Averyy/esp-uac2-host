@@ -54,7 +54,7 @@ idf.py -B build-no-feedback -DSDKCONFIG=sdkconfig.no-feedback \
 idf.py -B build-no-feedback -p PORT flash monitor
 ```
 
-CI builds the default and every profile with ESP-IDF 5.4.
+The Build workflow, started by hand, builds the default and every profile with ESP-IDF 5.4.
 
 The [test harness](../../README.md#test-harness) recognizes a profile by the product string, and checks that the descriptors match it. What it expects:
 

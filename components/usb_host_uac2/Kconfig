@@ -82,6 +82,49 @@ menu "UAC2 Host Driver"
             play silence. Enable for a device whose advertised ranges are
             incomplete: the rate is then sent with only a warning.
 
+    config UAC2_USB_ISR_IN_IRAM
+        bool "Run the USB interrupt handler from RAM (High Speed)"
+        default y
+        depends on IDF_TARGET_ESP32P4
+        select USB_HOST_ISR_HANDLER_IN_IRAM
+        help
+            At High Speed the USB interrupt has 125 us to queue the next
+            packet. From flash it is sometimes late, and packets get lost. This
+            option turns on USB_HOST_ISR_HANDLER_IN_IRAM (espressif/usb 1.7.0
+            or newer) and compiles the USB Host Library, its hardware layer and
+            this driver with -O2, because with ESP-IDF's default -Og a few
+            helper functions stay in flash. Takes about 5 KB of RAM. Only turn
+            this off if every device runs at Full Speed.
+
+    config UAC2_USB_START_GUARD
+        bool "Keep USB transfers from starting at a frame boundary"
+        default y
+        depends on IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4
+        help
+            The USB controller can fail when ESP-IDF starts an isochronous or
+            interrupt transfer just as a USB frame ends. On the ESP32-S3 that
+            endpoint stops (esp-usb#627), at High Speed on the ESP32-P4 all of
+            USB stops. This option wraps usb_dwc_hal_chan_activate() with the
+            linker's --wrap and holds such a start back for up to 25 us (High
+            Speed, 45 us without UAC2_USB_ISR_IN_IRAM) or 120 us (Full Speed),
+            with interrupts off. It covers every USB class driver in the app.
+            Turn it off if the app wraps the same function itself.
+
+    config UAC2_USB_ADDRESS_GUARD
+        bool "Skip the USB addresses at which playback sends nothing"
+        default y
+        help
+            The USB controller sends no isochronous or interrupt OUT packets to
+            an address that is a multiple of 16 if the endpoint's maximum packet
+            size is above 64 bytes (ESP32-S3) or 256 bytes (ESP32-P4). ESP-IDF
+            gives every new connection the next address, so without this option
+            playback fails after the 16th, 32nd, ... connection since
+            usb_host_install(), until the device is connected again.
+            This option wraps enum_process(), usbh_devs_open() and
+            usbh_dev_close() of the USB Host Library with the linker's --wrap,
+            so that it skips these addresses. If the linker doesn't find one of
+            them in a later version of the library, turn this option off.
+
     config UAC2_STOP_STREAMS_ON_RESTART
         bool "Stop streams before esp_restart()"
         default n

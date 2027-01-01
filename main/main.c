@@ -66,7 +66,7 @@ static heap_trace_record_t s_heap_trace_records[HEAP_TRACE_RECORDS];
 #define HOST_LIB_TASK_PRIORITY  2
 #define UAC2_TASK_PRIORITY      3
 #define UAC2_TASK_STACK_SIZE    (6 * 1024)
-#define DEV_TASK_STACK_SIZE     (16 * 1024)
+#define DEV_TASK_STACK_SIZE     (20 * 1024)
 
 // Tone test config
 #define TONE_SAMPLE_RATE    48000
@@ -89,7 +89,8 @@ static heap_trace_record_t s_heap_trace_records[HEAP_TRACE_RECORDS];
 #define TONE_AMPLITUDE      0.5f
 #endif
 #define TONE_BUF_MS         10
-#define TONE_BUF_SIZE       ((TONE_SAMPLE_RATE / 1000) * TONE_BUF_MS * TONE_CHANNELS * (TONE_BIT_DEPTH / 8))
+// Room for samples in 4-byte slots, which many devices use at High Speed
+#define TONE_BUF_SIZE       ((TONE_SAMPLE_RATE / 1000) * TONE_BUF_MS * TONE_CHANNELS * 4)
 static const char *TAG = "uac2-host";
 
 // ── App state ────────────────────────────────────────────────────
@@ -620,20 +621,23 @@ static bool assert_simulator_profile_expectations(const uac2_device_info_t *info
     }
 }
 
-static uint32_t tone_chunk_bytes(uint32_t sample_rate, uint8_t bit_depth,
+// Bytes one sample takes in the playback stream, noted by start_playback(). A
+// device can carry 24-bit samples in 4-byte slots, and in 3 at another speed.
+static uint8_t s_slot_bytes = 3;
+
+static uint32_t tone_chunk_bytes(uint32_t sample_rate,
                                  uint32_t interval_ms, uint32_t *frame_remainder)
 {
-    uint32_t bytes_per_frame = TONE_CHANNELS * (bit_depth / 8);
+    uint32_t bytes_per_frame = TONE_CHANNELS * s_slot_bytes;
     uint64_t frame_total = ((uint64_t)sample_rate * interval_ms) + *frame_remainder;
     uint32_t frames = (uint32_t)(frame_total / 1000);
     *frame_remainder = (uint32_t)(frame_total % 1000);
     return frames * bytes_per_frame;
 }
 
-static uint32_t max_tone_chunk_bytes(uint32_t sample_rate, uint8_t bit_depth,
-                                     uint32_t interval_ms)
+static uint32_t max_tone_chunk_bytes(uint32_t sample_rate, uint32_t interval_ms)
 {
-    uint32_t bytes_per_frame = TONE_CHANNELS * (bit_depth / 8);
+    uint32_t bytes_per_frame = TONE_CHANNELS * s_slot_bytes;
     uint32_t max_frames = (uint32_t)((((uint64_t)sample_rate * interval_ms) + 999) / 1000);
     return max_frames * bytes_per_frame;
 }
@@ -682,11 +686,10 @@ static bool find_capture_iface_config(const uac2_device_info_t *info,
 }
 
 /**
- * uac2_host_device_start() for a playback stream fed from the tone generator,
- * which writes packed samples (bit_depth / 8 bytes). A device may carry 24-bit
- * samples in 4-byte slots; packed data would misframe its audio while write
- * counts still look fine, so such a stream is stopped again and reported as
- * ESP_FAIL. Every harness start that writes tone goes through here.
+ * uac2_host_device_start() for a playback stream fed from the tone generator.
+ * Notes how many bytes the stream has for each sample: tone written in another
+ * layout would misframe its audio while write counts still look fine. Every
+ * harness start that writes tone goes through here, before it sets up a tone.
  */
 static esp_err_t start_playback(uac2_host_device_handle_t dev, const uac2_host_stream_config_t *cfg)
 {
@@ -696,15 +699,12 @@ static esp_err_t start_playback(uac2_host_device_handle_t dev, const uac2_host_s
     }
     uac2_host_stream_info_t info;
     err = uac2_host_device_get_stream_info(dev, &info);
-    if (err == ESP_OK && info.sub_slot_size * 8 != info.bit_resolution) {
-        ESP_LOGE(TAG, "Unsupported sample layout for this harness: %d-bit samples in %d-byte slots",
-                 info.bit_resolution, info.sub_slot_size);
-        err = ESP_FAIL;
-    }
     if (err != ESP_OK) {
         uac2_host_device_stop(dev);
+        return err;
     }
-    return err;
+    s_slot_bytes = info.sub_slot_size;
+    return ESP_OK;
 }
 
 static void tone_init(tone_gen_t *gen, uint32_t sample_rate, uint8_t bit_depth, float freq_hz)
@@ -713,6 +713,7 @@ static void tone_init(tone_gen_t *gen, uint32_t sample_rate, uint8_t bit_depth, 
         .sample_rate = sample_rate,
         .channels = TONE_CHANNELS,
         .bit_depth = bit_depth,
+        .slot_bytes = s_slot_bytes,
         .frequency = freq_hz,
         .amplitude = TONE_AMPLITUDE,
     };
@@ -725,13 +726,12 @@ static uint32_t prefill_tone_buffer(uac2_host_device_handle_t dev, tone_gen_t *g
                                     uint32_t prefill_ms)
 {
     uint32_t sample_rate = gen->config.sample_rate;
-    uint8_t bit_depth = gen->config.bit_depth;
     uint32_t frame_remainder = 0;
     uint32_t writes = 0;
     uint8_t tone_buf[TONE_BUF_SIZE];
     uint32_t prefill_writes = prefill_ms / TONE_BUF_MS;
     for (uint32_t i = 0; i < prefill_writes; i++) {
-        uint32_t buf_size = tone_chunk_bytes(sample_rate, bit_depth, TONE_BUF_MS, &frame_remainder);
+        uint32_t buf_size = tone_chunk_bytes(sample_rate, TONE_BUF_MS, &frame_remainder);
         tone_gen_fill(gen, tone_buf, buf_size);
         if (uac2_host_device_write(dev, tone_buf, buf_size, 100) == ESP_OK) {
             writes++;
@@ -768,14 +768,13 @@ static uint32_t feed_tone_for_writes(app_state_t *app, uac2_host_device_handle_t
                                      const char *label)
 {
     uint32_t sample_rate = gen->config.sample_rate;
-    uint8_t bit_depth = gen->config.bit_depth;
     uint32_t frame_remainder = 0;
     uint32_t writes = 0;
     uint32_t writes_per_sec = 1000 / TONE_BUF_MS;
     uint8_t tone_buf[TONE_BUF_SIZE];
     int64_t deadline = write_deadline_us(target_writes);
     while (app->dev_connected && writes < target_writes && esp_timer_get_time() < deadline) {
-        uint32_t buf_size = tone_chunk_bytes(sample_rate, bit_depth, TONE_BUF_MS, &frame_remainder);
+        uint32_t buf_size = tone_chunk_bytes(sample_rate, TONE_BUF_MS, &frame_remainder);
         tone_gen_fill(gen, tone_buf, buf_size);
         esp_err_t err = uac2_host_device_write(dev, tone_buf, buf_size, 100);
         if (err == ESP_ERR_INVALID_STATE) {
@@ -871,23 +870,15 @@ static int stream_tone(app_state_t *app, uint32_t sample_rate,
     ESP_LOGI(TAG, "stream_start: %" PRId64 " us, first_frame=%" PRId64 " us",
              t1 - t0, start_time);
 
-    uint32_t bytes_per_sample = bit_depth / 8;
-    uint32_t max_chunk_size = max_tone_chunk_bytes(sample_rate, bit_depth, TONE_BUF_MS);
+    uint32_t max_chunk_size = max_tone_chunk_bytes(sample_rate, TONE_BUF_MS);
     uint32_t frame_remainder = 0;
 
     ESP_LOGI(TAG, "Streaming %d Hz @ %" PRIu32 " Hz/%d-bit for %d sec (%" PRIu32 " B/ms)",
              (int)freq_hz, sample_rate, bit_depth, duration_sec,
-             (uint32_t)(((uint64_t)sample_rate * TONE_CHANNELS * bytes_per_sample) / 1000));
+             (uint32_t)(((uint64_t)sample_rate * TONE_CHANNELS * s_slot_bytes) / 1000));
 
     tone_gen_t gen;
-    tone_gen_config_t tone_cfg = {
-        .sample_rate = sample_rate,
-        .channels = TONE_CHANNELS,
-        .bit_depth = bit_depth,
-        .frequency = freq_hz,
-        .amplitude = TONE_AMPLITUDE,
-    };
-    tone_gen_init(&gen, &tone_cfg);
+    tone_init(&gen, sample_rate, bit_depth, freq_hz);
 
     uint8_t tone_buf[TONE_BUF_SIZE];
     if (max_chunk_size > TONE_BUF_SIZE) {
@@ -902,14 +893,14 @@ static int stream_tone(app_state_t *app, uint32_t sample_rate,
 
     // Pre-fill ring buffer (~50ms)
     for (int i = 0; i < 50 / TONE_BUF_MS && app->dev_connected; i++) {
-        uint32_t buf_size = tone_chunk_bytes(sample_rate, bit_depth, TONE_BUF_MS, &frame_remainder);
+        uint32_t buf_size = tone_chunk_bytes(sample_rate, TONE_BUF_MS, &frame_remainder);
         tone_gen_fill(&gen, tone_buf, buf_size);
         uac2_host_device_write(app->uac2_dev, tone_buf, buf_size, 100);
     }
 
     int64_t deadline = write_deadline_us(target_writes);
     while (app->dev_connected && writes < target_writes && esp_timer_get_time() < deadline) {
-        uint32_t buf_size = tone_chunk_bytes(sample_rate, bit_depth, TONE_BUF_MS, &frame_remainder);
+        uint32_t buf_size = tone_chunk_bytes(sample_rate, TONE_BUF_MS, &frame_remainder);
         tone_gen_fill(&gen, tone_buf, buf_size);
         esp_err_t wr = uac2_host_device_write(app->uac2_dev, tone_buf, buf_size, 100);
         if (wr == ESP_ERR_INVALID_STATE) break;
@@ -923,7 +914,7 @@ static int stream_tone(app_state_t *app, uint32_t sample_rate,
 
     int seconds = (int)(writes / writes_per_sec);
     tone_fade_out_and_drain(app, &gen, tone_buf,
-                            tone_chunk_bytes(sample_rate, bit_depth, TONE_BUF_MS, &frame_remainder));
+                            tone_chunk_bytes(sample_rate, TONE_BUF_MS, &frame_remainder));
     if (app->dev_connected && !no_frames_missed(missed_frames(app->uac2_dev), "stream_tone")) {
         seconds = 0;
     }
@@ -956,7 +947,7 @@ static void run_live_suspend_resume_check(app_state_t *app)
     }
 
     uint8_t tone_buf[TONE_BUF_SIZE];
-    uint32_t chunk = max_tone_chunk_bytes(48000, 24, TONE_BUF_MS);
+    uint32_t chunk = max_tone_chunk_bytes(48000, TONE_BUF_MS);
     tone_gen_t warmup;
     tone_init(&warmup, 48000, 24, TONE_FREQ_HZ);
     (void)prefill_tone_buffer(app->uac2_dev, &warmup, 50);
@@ -969,16 +960,9 @@ static void run_live_suspend_resume_check(app_state_t *app)
     ESP_LOGI(TAG, "  suspend: %s", esp_err_to_name(suspend_err));
 
     tone_gen_t gen;
-    tone_gen_config_t tone_cfg = {
-        .sample_rate = 48000,
-        .channels = TONE_CHANNELS,
-        .bit_depth = 24,
-        .frequency = TONE_FREQ_HZ,
-        .amplitude = TONE_AMPLITUDE,
-    };
-    tone_gen_init(&gen, &tone_cfg);
-    tone_gen_fill(&gen, tone_buf, TONE_BUF_SIZE);
-    esp_err_t write_while_suspended = uac2_host_device_write(app->uac2_dev, tone_buf, TONE_BUF_SIZE, 50);
+    tone_init(&gen, 48000, 24, TONE_FREQ_HZ);
+    tone_gen_fill(&gen, tone_buf, chunk);
+    esp_err_t write_while_suspended = uac2_host_device_write(app->uac2_dev, tone_buf, chunk, 50);
     ESP_LOGI(TAG, "  write while suspended: %s", esp_err_to_name(write_while_suspended));
 
     esp_err_t suspend_again_err = uac2_host_device_suspend(app->uac2_dev);
@@ -1049,7 +1033,7 @@ static bool duplex_stream(app_state_t *app, uac2_host_device_handle_t rx_dev, to
     uint32_t tx_missed = 0, rx_missed = 0;
     int last_sec = 0;
     while (app->dev_connected && esp_timer_get_time() < end) {
-        uint32_t buf_size = tone_chunk_bytes(48000, 24, TONE_BUF_MS, &frame_remainder);
+        uint32_t buf_size = tone_chunk_bytes(48000, TONE_BUF_MS, &frame_remainder);
         tone_gen_fill(gen, tone_buf, buf_size);
         esp_err_t err = uac2_host_device_write(app->uac2_dev, tone_buf, buf_size, 100);
         if (err == ESP_ERR_INVALID_STATE) break;
@@ -1099,7 +1083,7 @@ static bool duplex_stream(app_state_t *app, uac2_host_device_handle_t rx_dev, to
     uint32_t ring_writes = 0;
     uac2_host_buffer_status_t tx_buf;
     if (uac2_host_device_get_buffer_status(app->uac2_dev, &tx_buf) == ESP_OK) {
-        ring_writes = tx_buf.ring_capacity / TONE_BUF_SIZE;
+        ring_writes = tx_buf.ring_capacity / max_tone_chunk_bytes(48000, TONE_BUF_MS);
     }
     double slack = ring_writes + 2 + want_writes * 0.0005;
     bool tx_ok = writes + writes_per_sec / 2 >= want_writes &&
@@ -1193,8 +1177,8 @@ static void run_live_duplex_guard_check(app_state_t *app)
     };
 
     tone_gen_t gen;
-    tone_init(&gen, 48000, 24, TONE_FREQ_HZ);
     esp_err_t tx_start_err = start_playback(app->uac2_dev, &tx_cfg);
+    tone_init(&gen, 48000, 24, TONE_FREQ_HZ);
     ESP_LOGI(TAG, "  start TX: %s", esp_err_to_name(tx_start_err));
     if (tx_start_err == ESP_OK) {
         (void)prefill_tone_buffer(app->uac2_dev, &gen, 50);
@@ -1216,7 +1200,7 @@ static void run_live_duplex_guard_check(app_state_t *app)
 
     if (tx_start_err == ESP_OK) {
         uint8_t tone_buf[TONE_BUF_SIZE];
-        tone_fade_out_and_drain(app, &gen, tone_buf, max_tone_chunk_bytes(48000, 24, TONE_BUF_MS));
+        tone_fade_out_and_drain(app, &gen, tone_buf, max_tone_chunk_bytes(48000, TONE_BUF_MS));
         uac2_host_device_stop(app->uac2_dev);
     }
     close_device_with_retry(rx_dev, "Duplex RX");
@@ -1380,10 +1364,10 @@ static void run_live_sample_rate_guard_check(app_state_t *app)
     esp_err_t set_idle = ESP_FAIL;
     uint32_t rate_active = 0;
     uint8_t tone_buf[TONE_BUF_SIZE];
-    uint32_t chunk = max_tone_chunk_bytes(48000, 24, TONE_BUF_MS);
     tone_gen_t gen;
-    tone_init(&gen, 48000, 24, TONE_FREQ_HZ);
     esp_err_t start_err = start_playback(app->uac2_dev, &tx_cfg);
+    uint32_t chunk = max_tone_chunk_bytes(48000, TONE_BUF_MS);
+    tone_init(&gen, 48000, 24, TONE_FREQ_HZ);
     if (start_err == ESP_OK) {
         (void)prefill_tone_buffer(app->uac2_dev, &gen, 50);
         set_active = uac2_host_device_set_sample_rate(rx_dev, 44100);
@@ -1573,15 +1557,10 @@ static void run_stream_tests(app_state_t *app)
             ESP_LOGE(TAG, "=== TEST 2: FAIL (stream start: %s) ===", esp_err_to_name(err));
         } else {
             tone_gen_t gen;
-            tone_gen_config_t tcfg = {
-                .sample_rate = TONE_SAMPLE_RATE, .channels = TONE_CHANNELS,
-                .bit_depth = TONE_BIT_DEPTH, .frequency = TONE_FREQ_HZ,
-                .amplitude = TONE_AMPLITUDE,
-            };
-            tone_gen_init(&gen, &tcfg);
+            tone_init(&gen, TONE_SAMPLE_RATE, TONE_BIT_DEPTH, TONE_FREQ_HZ);
 
             uint8_t tbuf[TONE_BUF_SIZE];
-            uint32_t bsz = (TONE_SAMPLE_RATE / 1000) * TONE_BUF_MS * TONE_CHANNELS * (TONE_BIT_DEPTH / 8);
+            uint32_t bsz = max_tone_chunk_bytes(TONE_SAMPLE_RATE, TONE_BUF_MS);
             // Without its feature unit there is nothing to exercise; that is
             // a topology failure, not a device without controls
             bool t2_pass = fu != NULL;
@@ -1757,14 +1736,9 @@ static void run_stream_tests(app_state_t *app)
                 t5_pass = false;
             }
             tone_gen_t gen;
-            tone_gen_config_t tcfg = {
-                .sample_rate = 48000, .channels = TONE_CHANNELS,
-                .bit_depth = TONE_BIT_DEPTH, .frequency = TONE_FREQ_HZ,
-                .amplitude = TONE_AMPLITUDE,
-            };
-            tone_gen_init(&gen, &tcfg);
+            tone_init(&gen, 48000, TONE_BIT_DEPTH, TONE_FREQ_HZ);
             uint8_t tbuf[TONE_BUF_SIZE];
-            uint32_t bsz = (48000 / 1000) * TONE_BUF_MS * TONE_CHANNELS * 3;
+            uint32_t bsz = max_tone_chunk_bytes(48000, TONE_BUF_MS);
             for (int i = 0; i < 100 && app->dev_connected; i++) {
                 tone_gen_fill(&gen, tbuf, bsz);
                 uac2_host_device_write(app->uac2_dev, tbuf, bsz, 100);
@@ -1806,14 +1780,9 @@ static void run_stream_tests(app_state_t *app)
             uint32_t expected_feedback = sample_rate_to_feedback_q16(scfg.sample_freq);
             const uint32_t feedback_tolerance = 256;  // ~0.0039 samples/frame
             tone_gen_t gen;
-            tone_gen_config_t tcfg = {
-                .sample_rate = 48000, .channels = TONE_CHANNELS,
-                .bit_depth = TONE_BIT_DEPTH, .frequency = TONE_FREQ_HZ,
-                .amplitude = TONE_AMPLITUDE,
-            };
-            tone_gen_init(&gen, &tcfg);
+            tone_init(&gen, 48000, TONE_BIT_DEPTH, TONE_FREQ_HZ);
             uint8_t tbuf[TONE_BUF_SIZE];
-            uint32_t bsz = (48000 / 1000) * TONE_BUF_MS * TONE_CHANNELS * 3;
+            uint32_t bsz = max_tone_chunk_bytes(48000, TONE_BUF_MS);
             for (int i = 0; i < 50 / TONE_BUF_MS && app->dev_connected; i++) {
                 tone_gen_fill(&gen, tbuf, bsz);
                 uac2_host_device_write(app->uac2_dev, tbuf, bsz, 100);
@@ -1940,14 +1909,9 @@ static void run_stream_tests(app_state_t *app)
             }
             int64_t stime = uac2_host_device_get_start_time(app->uac2_dev);
             tone_gen_t gen;
-            tone_gen_config_t tcfg = {
-                .sample_rate = 48000, .channels = TONE_CHANNELS,
-                .bit_depth = TONE_BIT_DEPTH, .frequency = freqs[i],
-                .amplitude = TONE_AMPLITUDE,
-            };
-            tone_gen_init(&gen, &tcfg);
+            tone_init(&gen, 48000, TONE_BIT_DEPTH, freqs[i]);
             uint8_t tbuf[TONE_BUF_SIZE];
-            uint32_t bsz = (48000 / 1000) * TONE_BUF_MS * TONE_CHANNELS * 3;
+            uint32_t bsz = max_tone_chunk_bytes(48000, TONE_BUF_MS);
             for (int j = 0; j < 50 / TONE_BUF_MS && app->dev_connected; j++) {
                 tone_gen_fill(&gen, tbuf, bsz);
                 uac2_host_device_write(app->uac2_dev, tbuf, bsz, 100);
@@ -2160,14 +2124,9 @@ static void run_stream_tests(app_state_t *app)
             ESP_LOGE(TAG, "=== TEST 11: FAIL (start: %s) ===", esp_err_to_name(err));
         } else {
             tone_gen_t gen;
-            tone_gen_config_t tcfg = {
-                .sample_rate = 48000, .channels = TONE_CHANNELS,
-                .bit_depth = TONE_BIT_DEPTH, .frequency = TONE_FREQ_HZ,
-                .amplitude = TONE_AMPLITUDE,
-            };
-            tone_gen_init(&gen, &tcfg);
+            tone_init(&gen, 48000, TONE_BIT_DEPTH, TONE_FREQ_HZ);
             uint8_t tbuf[TONE_BUF_SIZE];
-            uint32_t bsz = (48000 / 1000) * TONE_BUF_MS * TONE_CHANNELS * 3;
+            uint32_t bsz = max_tone_chunk_bytes(48000, TONE_BUF_MS);
             ESP_LOGI(TAG, "  Phase 1: Normal feed (2s)");
             uint32_t writes = 0;
             uint32_t wps = 1000 / TONE_BUF_MS;

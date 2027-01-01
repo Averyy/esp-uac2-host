@@ -25,6 +25,7 @@ typedef struct {
     uint32_t sample_rate;       // e.g. 48000
     uint8_t  channels;          // e.g. 2
     uint8_t  bit_depth;         // 16 or 24
+    uint8_t  slot_bytes;        // bytes one sample takes in the stream (sub_slot_size)
     float    frequency;         // tone frequency in Hz (e.g. 1000.0)
     float    amplitude;         // 0.0 to 1.0
 } tone_gen_config_t;

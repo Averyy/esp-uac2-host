@@ -4,7 +4,7 @@ Read-only files from other projects, and descriptors captured from a real device
 
 | File | Content | Source |
 |---|---|---|
-| `minidsp_2x4hd_descriptors.h` | Device descriptor (18 bytes) and configuration descriptor (373 bytes) of a miniDSP 2x4 HD | Captured with an ESP32-S3 on 2026-04-06 |
+| `minidsp_2x4hd_descriptors.h` | Device descriptor (18 bytes) and configuration descriptors (373 bytes each) of a miniDSP 2x4 HD at Full Speed and High Speed | Captured with an ESP32-S3 on 2026-04-06 and an ESP32-P4 on 2026-12-31 |
 | `espressif-uac1/uac_host.c` | Espressif's UAC1 host driver, whose structure this driver follows (Apache-2.0) | https://github.com/espressif/esp-usb/blob/master/host/class/uac/usb_host_uac/uac_host.c |
 | `espressif-uac1/uac_descriptors.c` | Its descriptor printout | https://github.com/espressif/esp-usb/blob/master/host/class/uac/usb_host_uac/uac_descriptors.c |
 | `espressif-uac1/include/usb/uac_host.h` | Its public header | https://github.com/espressif/esp-usb/blob/master/host/class/uac/usb_host_uac/include/usb/uac_host.h |

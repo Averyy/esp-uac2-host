@@ -11,6 +11,7 @@ What the driver is built on, its design goals, and how UAC2 differs from UAC1. T
 | USB Host Library | Component `usb` in ESP-IDF 5.x, `espressif/usb` on 6.x |
 | Host controller driver (DWC_OTG) | Scatter/gather DMA |
 | ESP32-S3 USB OTG | Full Speed (12 Mbit/s), 8 host channels, 1024 bytes of FIFO |
+| ESP32-P4 USB OTG | High Speed (480 Mbit/s), 16 host channels, 4096 bytes of FIFO |
 
 ## Design goals
 

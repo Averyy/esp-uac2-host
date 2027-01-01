@@ -20,7 +20,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
-#include "freertos/ringbuf.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -109,6 +108,20 @@ typedef enum {
 } uac2_iface_state_t;
 
 // (FLAG_IFACE_WAIT_USER_DELETE removed — not needed; user must call device_close after DISCONNECTED)
+
+/**
+ * Byte queue between the application and the transfer callbacks. One side
+ * writes, the other reads, and neither copies inside a critical section.
+ */
+typedef struct {
+    uint8_t *buf;
+    uint32_t size;
+    uint32_t write_pos;
+    uint32_t read_pos;
+    atomic_uint queued;
+    SemaphoreHandle_t user_mutex;       // one application task at a time
+    SemaphoreHandle_t changed;          // given whenever a transfer moved data
+} audio_ring_t;
 
 /**
  * Physical USB device — shared by multiple interfaces on the same device.
@@ -240,7 +253,7 @@ typedef struct uac2_interface {
     atomic_bool ep_failed;              // a transfer failed, which halted the pipe
     atomic_bool fb_ep_failed;
     atomic_bool stalled;                // given up on (see tend_streams())
-    uint32_t packets_at_look;           // packets_done at the last look (event context)
+    int64_t packets_at_look;            // packets_done at the last look (event context)
     int looks_without_progress;
     atomic_int consecutive_errors;      // data URBs
     atomic_int fb_consecutive_errors;   // feedback URB; kept apart so a live
@@ -265,9 +278,9 @@ typedef struct uac2_interface {
     _Atomic int64_t audio_start_us;     // when the first written audio went out (0: not yet)
 
     // Packets against time (event context, see stream_follow_frames())
-    uint32_t packets_queued;            // since start()/resume()
-    uint32_t packets_done;
-    uint32_t first_audio_packet;        // TX: with written audio, RX: that brought data
+    int64_t packets_queued;             // since start()/resume()
+    int64_t packets_done;
+    int64_t first_audio_packet;         // TX: with written audio, RX: that brought data
     int start_packets_left;             // that still make audio_start_us more exact
     uint32_t packets_lost;              // skipped or failed, and gaps before a failure
     uint32_t gap_packets;               // gaps that origin_us has moved by
@@ -279,9 +292,8 @@ typedef struct uac2_interface {
     int recent_origin_idx;
 
     // Ring buffer
-    RingbufHandle_t ringbuf;
-    uint32_t ringbuf_size;
-    uint32_t ringbuf_spare;             // TX: room for a sample frame that waits for its rest
+    audio_ring_t ring;
+    uint32_t ringbuf_size;              // TX: without the room for a sample frame that waits for its rest
     uint32_t ringbuf_threshold;
     _Atomic bool tx_done_pending;
 
@@ -360,7 +372,6 @@ static atomic_int s_lifecycle_mutex_state;  // 0 = none, 1 = creating, 2 = ready
 
 static esp_err_t stream_stop_internal(uac2_iface_t *iface);
 static void stream_tx_xfer_submit(uac2_iface_t *iface, usb_transfer_t *xfer);
-static void stream_flush_ringbuf(uac2_iface_t *iface);
 static esp_err_t release_interface_claim(uac2_device_t *dev, uac2_iface_t *iface, TickType_t timeout_ticks);
 static esp_err_t stream_deactivate(uac2_iface_t *iface);
 static esp_err_t read_current_sample_rate(uac2_device_t *dev, uint32_t *sample_rate);
@@ -376,7 +387,7 @@ static inline bool stream_has_resources(const uac2_iface_t *iface)
 {
     return iface->xfer_count > 0 ||
            iface->fb_xfer != NULL ||
-           iface->ringbuf != NULL;
+           iface->ring.buf != NULL;
 }
 
 static SemaphoreHandle_t lifecycle_mutex(void)
@@ -496,11 +507,108 @@ static inline bool stream_is_live(uac2_iface_t *iface)
 static bool acquire_ringbuf_user(uac2_iface_t *iface)
 {
     atomic_fetch_add(&iface->rw_users, 1);
-    if (stream_is_active(iface) && iface->ringbuf) {
+    if (stream_is_active(iface) && iface->ring.buf) {
         return true;
     }
     atomic_fetch_sub(&iface->rw_users, 1);
     return false;
+}
+
+/**
+ * Change the state and wake the task waiting in device_write/device_read if
+ * the stream was running. Returns whether it was. rw_users, raised before the
+ * look at the state, keeps the ring buffer of a running stream until the end.
+ */
+static bool stream_change_state(uac2_iface_t *iface, uac2_iface_state_t next, bool only_if_active)
+{
+    atomic_fetch_add(&iface->rw_users, 1);
+    portENTER_CRITICAL(&iface->state_lock);
+    bool was_active = iface->state == UAC2_IFACE_STATE_ACTIVE;
+    if (was_active || !only_if_active) iface->state = next;
+    portEXIT_CRITICAL(&iface->state_lock);
+    if (was_active) xSemaphoreGive(iface->ring.changed);
+    atomic_fetch_sub(&iface->rw_users, 1);
+    return was_active;
+}
+
+/** Take a running stream out of ACTIVE. Returns false, and changes nothing, if it wasn't running. */
+static bool stream_leave_active(uac2_iface_t *iface, uac2_iface_state_t next)
+{
+    return stream_change_state(iface, next, true);
+}
+
+/** End the stream, whatever its state. */
+static void stream_set_idle(uac2_iface_t *iface)
+{
+    stream_change_state(iface, UAC2_IFACE_STATE_IDLE, false);
+}
+
+static void ring_delete(audio_ring_t *ring)
+{
+    if (ring->user_mutex) vSemaphoreDelete(ring->user_mutex);
+    if (ring->changed) vSemaphoreDelete(ring->changed);
+    free(ring->buf);
+    memset(ring, 0, sizeof(*ring));
+}
+
+static bool ring_create(audio_ring_t *ring, uint32_t size)
+{
+    memset(ring, 0, sizeof(*ring));
+    ring->size = size;
+    ring->user_mutex = xSemaphoreCreateMutex();
+    ring->changed = xSemaphoreCreateBinary();
+    ring->buf = malloc(size);
+    if (!ring->buf || !ring->user_mutex || !ring->changed) {
+        ring_delete(ring);
+        return false;
+    }
+    return true;
+}
+
+/** Queue all of data, or nothing if it doesn't fit. */
+static bool ring_put(audio_ring_t *ring, const uint8_t *data, uint32_t size)
+{
+    if (size > ring->size - atomic_load(&ring->queued)) return false;
+    uint32_t to_end = ring->size - ring->write_pos;
+    uint32_t first = size < to_end ? size : to_end;
+    memcpy(ring->buf + ring->write_pos, data, first);
+    memcpy(ring->buf, data + first, size - first);
+    ring->write_pos = (ring->write_pos + size) % ring->size;
+    atomic_fetch_add(&ring->queued, size);
+    return true;
+}
+
+/** Move up to size queued bytes to dst. Returns how many there were. */
+static uint32_t ring_take(audio_ring_t *ring, uint8_t *dst, uint32_t size)
+{
+    uint32_t queued = atomic_load(&ring->queued);
+    if (size > queued) size = queued;
+    uint32_t to_end = ring->size - ring->read_pos;
+    uint32_t first = size < to_end ? size : to_end;
+    memcpy(dst, ring->buf + ring->read_pos, first);
+    memcpy(dst + first, ring->buf, size - first);
+    ring->read_pos = (ring->read_pos + size) % ring->size;
+    atomic_fetch_sub(&ring->queued, size);
+    return size;
+}
+
+/** Only while neither side uses the ring. */
+static void ring_clear(audio_ring_t *ring)
+{
+    ring->write_pos = 0;
+    ring->read_pos = 0;
+    atomic_store(&ring->queued, 0);
+}
+
+/**
+ * Wait until a transfer has moved data. False once the timeout, counted from
+ * start, is over or the stream no longer runs.
+ */
+static bool ring_wait(uac2_iface_t *iface, TickType_t start, TickType_t timeout)
+{
+    TickType_t elapsed = xTaskGetTickCount() - start;
+    return stream_is_active(iface) && elapsed < timeout &&
+           xSemaphoreTake(iface->ring.changed, timeout - elapsed) == pdTRUE;
 }
 
 /**
@@ -1016,8 +1124,7 @@ static int stream_tally_isoc_packets(uac2_iface_t *iface, const usb_transfer_t *
 
 #if !CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM
 // One hint per boot: skipped packets on a High Speed port often mean the HCD
-// interrupt handler ran from flash and re-armed the channel too late. A linker
-// fragment that moves it to IRAM leaves the option unset, so this can't tell
+// interrupt handler ran from flash and re-armed the channel too late
 static atomic_bool s_hs_skip_hint_given;
 #endif
 
@@ -1039,9 +1146,9 @@ static void publish_missed_frames(uac2_iface_t *iface)
 }
 
 /** Whether losing this packet (counted from start()/resume()) loses audio, not start-up silence. */
-static bool packet_has_audio(const uac2_iface_t *iface, uint32_t packet)
+static bool packet_has_audio(const uac2_iface_t *iface, int64_t packet)
 {
-    return iface->audio_seen && (int32_t)(packet - iface->first_audio_packet) >= 0;
+    return iface->audio_seen && packet >= iface->first_audio_packet;
 }
 
 static void restart_frame_origin(uac2_iface_t *iface)
@@ -1075,8 +1182,8 @@ static void stream_follow_frames(uac2_iface_t *iface, const usb_transfer_t *xfer
 {
     bool completed = xfer->status == USB_TRANSFER_STATUS_COMPLETED;
     int num_pkts = xfer->num_isoc_packets;
-    uint32_t first = iface->packets_done;
-    uint32_t last = first + num_pkts - 1;
+    int64_t first = iface->packets_done;
+    int64_t last = first + num_pkts - 1;
     iface->packets_done += num_pkts;
 
     // A capture device may leave the first packets unanswered or empty
@@ -1117,7 +1224,7 @@ static void stream_follow_frames(uac2_iface_t *iface, const usb_transfer_t *xfer
     }
 
     int64_t origin = now - packet_wire_us(iface, xfer->isoc_packet_desc[num_pkts - 1].num_bytes) -
-                     (int64_t)last * packet_us(iface);
+                     last * packet_us(iface);
     if (origin < iface->origin_us) {
         // Not the packets were late until now but the callbacks
         uint32_t early = iface->gap_packets > 0 ? late_packets(iface, iface->origin_us - origin) : 0;
@@ -1143,7 +1250,7 @@ static void stream_follow_frames(uac2_iface_t *iface, const usb_transfer_t *xfer
 
     if (iface->dir == UAC2_STREAM_TX && iface->start_packets_left > 0) {
         iface->start_packets_left -= num_pkts;
-        int64_t audio_start = origin + (int64_t)iface->first_audio_packet * packet_us(iface);
+        int64_t audio_start = origin + iface->first_audio_packet * packet_us(iface);
         int64_t best = atomic_load(&iface->audio_start_us);
         if (best == 0 || audio_start < best) {
             atomic_store(&iface->audio_start_us, audio_start);
@@ -1166,10 +1273,8 @@ static void stream_log_issues_throttled(uac2_iface_t *iface)
 #if !CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM
     if (iface->log_skipped_pkts && iface->parent->high_speed &&
         !atomic_exchange(&s_hs_skip_hint_given, true)) {
-        ESP_LOGW(TAG, "Skipped packets at High Speed. A common cause is the USB Host interrupt "
-                 "handler running from flash and missing a microframe (esp-usb#654): enable "
-                 "CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM (espressif/usb after 1.6.1) or map hcd_dwc "
-                 "and usb_dwc_hal to IRAM, see the README");
+        ESP_LOGW(TAG, "Packets lost at High Speed. Set CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM=y "
+                 "(espressif/usb 1.7.0 or newer): from flash, the USB interrupt is sometimes late");
     }
 #endif
     ESP_LOGW(TAG, "%s iface %d: %" PRIu32 " packets skipped, %" PRIu32 " packet errors, "
@@ -1190,11 +1295,7 @@ static void stream_fail(uac2_iface_t *iface)
 {
     // Only a still-running stream dies: a stop that already moved it to IDLE
     // must not be left in ERROR
-    portENTER_CRITICAL(&iface->state_lock);
-    bool was_active = iface->state == UAC2_IFACE_STATE_ACTIVE;
-    if (was_active) iface->state = UAC2_IFACE_STATE_ERROR;
-    portEXIT_CRITICAL(&iface->state_lock);
-    if (was_active && iface->user_cb) {
+    if (stream_leave_active(iface, UAC2_IFACE_STATE_ERROR) && iface->user_cb) {
         iface->user_cb(iface, UAC2_HOST_DEVICE_EVENT_STREAM_ERROR, iface->user_cb_arg);
     }
 }
@@ -1283,29 +1384,6 @@ static uint32_t tx_next_packet_samples(uac2_iface_t *iface, uint32_t max_samples
     return uac2_tx_next_packet_samples(rate_q16, &iface->fb_accumulator, max_samples);
 }
 
-/** Move up to size bytes of queued audio to dst. Returns how many there were. */
-static size_t ring_take(RingbufHandle_t ring, uint8_t *dst, size_t size)
-{
-    size_t taken = 0;
-    // Each call returns contiguous bytes only, so it takes two where the ring wraps
-    while (taken < size) {
-        size_t n = 0;
-        void *item = xRingbufferReceiveUpTo(ring, &n, 0, size - taken);
-        if (!item) break;
-        memcpy(dst + taken, item, n);
-        vRingbufferReturnItem(ring, item);
-        taken += n;
-    }
-    return taken;
-}
-
-static uint32_t ring_queued_bytes(const uac2_iface_t *iface)
-{
-    uint32_t size = iface->ringbuf_size + iface->ringbuf_spare;
-    size_t free_bytes = xRingbufferGetCurFreeSize(iface->ringbuf);
-    return free_bytes < size ? size - (uint32_t)free_bytes : 0;
-}
-
 static void stream_tx_xfer_submit(uac2_iface_t *iface, usb_transfer_t *xfer)
 {
     if (!stream_is_active(iface)) {
@@ -1331,9 +1409,9 @@ static void stream_tx_xfer_submit(uac2_iface_t *iface, usb_transfer_t *xfer)
         uint8_t *pkt_buf = xfer->data_buffer + bytes_filled;
         // A write may end inside a sample frame. Sent without its rest, it
         // would move everything after it to the wrong channel, so it waits.
-        size_t whole_frames = ring_queued_bytes(iface);
+        uint32_t whole_frames = atomic_load(&iface->ring.queued);
         if (frame_bytes) whole_frames -= whole_frames % frame_bytes;
-        size_t audio = ring_take(iface->ringbuf, pkt_buf, whole_frames < pkt_size ? whole_frames : pkt_size);
+        uint32_t audio = ring_take(&iface->ring, pkt_buf, whole_frames < pkt_size ? whole_frames : pkt_size);
         memset(pkt_buf + audio, 0, pkt_size - audio);
         // Silence before the first written audio is the start-up pre-roll;
         // after it, the writer did not keep up
@@ -1353,6 +1431,7 @@ static void stream_tx_xfer_submit(uac2_iface_t *iface, usb_transfer_t *xfer)
 
     esp_err_t err = usb_host_transfer_submit(xfer);
     iface->packets_queued += num_pkts;
+    xSemaphoreGive(iface->ring.changed);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "TX submit failed: %s", esp_err_to_name(err));
         // The audio in it is lost, as in the URBs behind a failed one
@@ -1364,7 +1443,7 @@ static void stream_tx_xfer_submit(uac2_iface_t *iface, usb_transfer_t *xfer)
 
     // Last, so that a slow callback doesn't hold up the URB
     if (iface->user_cb && !atomic_load(&iface->tx_done_pending) &&
-        ring_queued_bytes(iface) < iface->ringbuf_threshold) {
+        atomic_load(&iface->ring.queued) < iface->ringbuf_threshold) {
         atomic_store(&iface->tx_done_pending, true);
         iface->user_cb(iface, UAC2_HOST_DEVICE_EVENT_TX_DONE, iface->user_cb_arg);
     }
@@ -1407,19 +1486,18 @@ static void stream_rx_urb_done(uac2_iface_t *iface, usb_transfer_t *xfer)
         usb_isoc_packet_desc_t *pkt = &xfer->isoc_packet_desc[i];
         if (pkt->status == USB_TRANSFER_STATUS_COMPLETED && pkt->actual_num_bytes > 0) {
             uint8_t *pkt_data = xfer->data_buffer + (i * iface->ep_mps);
-            BaseType_t ok = xRingbufferSend(iface->ringbuf, pkt_data,
-                                            pkt->actual_num_bytes, 0);
-            if (ok != pdTRUE) {
+            if (!ring_put(&iface->ring, pkt_data, pkt->actual_num_bytes)) {
                 iface->log_dropped_bytes += pkt->actual_num_bytes;
                 atomic_fetch_add(&iface->dropped_bytes, pkt->actual_num_bytes);
             }
         }
     }
     stream_rx_xfer_submit(iface, xfer);
+    xSemaphoreGive(iface->ring.changed);
 
     // Last, so that neither holds up the URB: a log line takes 3 ms of UART time
     stream_log_issues_throttled(iface);
-    if (iface->user_cb && ring_queued_bytes(iface) >= iface->ringbuf_threshold) {
+    if (iface->user_cb && atomic_load(&iface->ring.queued) >= iface->ringbuf_threshold) {
         iface->user_cb(iface, UAC2_HOST_DEVICE_EVENT_RX_DONE, iface->user_cb_arg);
     }
 }
@@ -1935,9 +2013,11 @@ static esp_err_t stream_resources_alloc(uac2_iface_t *iface,
         return ESP_ERR_INVALID_SIZE;
     }
 
-    iface->ringbuf_spare = iface->dir == UAC2_STREAM_TX ? as->nr_channels * as->sub_slot_size - 1 : 0;
-    iface->ringbuf = xRingbufferCreate(rb_size + iface->ringbuf_spare, RINGBUF_TYPE_BYTEBUF);
-    if (!iface->ringbuf) {
+    uint32_t spare = iface->dir == UAC2_STREAM_TX ? as->nr_channels * as->sub_slot_size - 1 : 0;
+    if (!ring_create(&iface->ring, rb_size + spare)) {
+        ESP_LOGE(TAG, "No memory for the %" PRIu32 "-byte ring buffer (largest free block %u): "
+                 "set a smaller buffer_size or enable PSRAM",
+                 rb_size, (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
         return ESP_ERR_NO_MEM;
     }
 
@@ -1954,8 +2034,7 @@ static esp_err_t stream_resources_alloc(uac2_iface_t *iface,
                 iface->xfer[j] = NULL;
             }
             iface->xfer_count = 0;  // or stream_has_resources() keeps the interface "busy"
-            vRingbufferDelete(iface->ringbuf);
-            iface->ringbuf = NULL;
+            ring_delete(&iface->ring);
             return err;
         }
         iface->xfer_count = i + 1;
@@ -1972,8 +2051,7 @@ static esp_err_t stream_resources_alloc(uac2_iface_t *iface,
                 iface->xfer[i] = NULL;
             }
             iface->xfer_count = 0;
-            vRingbufferDelete(iface->ringbuf);
-            iface->ringbuf = NULL;
+            ring_delete(&iface->ring);
             return err;
         }
     }
@@ -1991,13 +2069,8 @@ static esp_err_t wait_for_rw_users_drained(uac2_iface_t *iface, uint32_t timeout
 {
     TickType_t start = xTaskGetTickCount();
     while (atomic_load(&iface->rw_users) > 0) {
-        if (iface->ringbuf) {
-            if (iface->dir == UAC2_STREAM_TX) {
-                stream_flush_ringbuf(iface);    // make room for a blocked writer
-            } else {
-                uint8_t dummy = 0;
-                xRingbufferSend(iface->ringbuf, &dummy, 1, 0);  // wake a blocked reader
-            }
+        if (iface->ring.changed) {
+            xSemaphoreGive(iface->ring.changed);
         }
         if ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(timeout_ms)) {
             ESP_LOGE(TAG, "%s: %u read/write callers still active after %" PRIu32 "ms — retaining ring buffer",
@@ -2029,10 +2102,7 @@ static esp_err_t stream_resources_free(uac2_iface_t *iface)
         iface->fb_xfer = NULL;
     }
 
-    if (iface->ringbuf) {
-        vRingbufferDelete(iface->ringbuf);
-        iface->ringbuf = NULL;
-    }
+    ring_delete(&iface->ring);
     return ESP_OK;
 }
 
@@ -2144,7 +2214,7 @@ static esp_err_t stream_submit_urbs(uac2_iface_t *iface)
  * usb_host_endpoint_halt() on a pipe with a URB executing waits, without a
  * timeout, for the channel to stop, and a channel error that lands during the
  * wait never wakes it (esp-usb hcd_dwc.c _pipe_cmd_halt(), still in
- * espressif/usb 1.6.0): stop() or suspend() would hang. Teardown lets the URBs
+ * espressif/usb 1.7.0): stop() or suspend() would hang. Teardown lets the URBs
  * finish instead; isochronous URBs complete on schedule even if the device
  * stops answering. The bound covers the data URBs, the longest feedback
  * interval iso_ep_interval_supported() accepts (32 frames at full speed, 32
@@ -2240,9 +2310,7 @@ static esp_err_t stream_abort_startup(uac2_iface_t *iface)
 {
     uac2_device_t *dev = iface->parent;
 
-    portENTER_CRITICAL(&iface->state_lock);
-    iface->state = UAC2_IFACE_STATE_IDLE;
-    portEXIT_CRITICAL(&iface->state_lock);
+    stream_set_idle(iface);
 
     esp_err_t wait_err = stream_quiesce(iface, "Startup abort");
     if (wait_err != ESP_OK) {
@@ -2277,29 +2345,6 @@ static esp_err_t stream_abort_startup(uac2_iface_t *iface)
     return ESP_OK;
 }
 
-static void stream_flush_ringbuf(uac2_iface_t *iface)
-{
-    if (!iface->ringbuf) {
-        return;
-    }
-
-    if (iface->dir == UAC2_STREAM_TX) {
-        size_t item_size;
-        void *item;
-        while ((item = xRingbufferReceiveUpTo(iface->ringbuf, &item_size, 0,
-                                               iface->ringbuf_size)) != NULL) {
-            vRingbufferReturnItem(iface->ringbuf, item);
-        }
-    } else {
-        size_t item_size;
-        void *item;
-        while ((item = xRingbufferReceiveUpTo(iface->ringbuf, &item_size, 0,
-                                               iface->ringbuf_size)) != NULL) {
-            vRingbufferReturnItem(iface->ringbuf, item);
-        }
-    }
-}
-
 static void stream_reset_runtime_state(uac2_iface_t *iface)
 {
     atomic_store(&iface->consecutive_errors, 0);
@@ -2320,7 +2365,7 @@ static esp_err_t resume_rollback_to_ready(uac2_iface_t *iface,
         cleanup_err = wait_for_rw_users_drained(iface, 2000, "Resume rollback");
     }
     if (cleanup_err == ESP_OK) {
-        stream_flush_ringbuf(iface);
+        ring_clear(&iface->ring);
         stream_reset_runtime_state(iface);
         bool gone = atomic_load(&iface->parent->gone);
         portENTER_CRITICAL(&iface->state_lock);
@@ -2885,6 +2930,10 @@ static esp_err_t uac2_host_device_connected(uint8_t addr)
             (const uint8_t *)config_desc, config_desc->wTotalLength, &info);
 
         if (is_uac2) {
+            if (addr % 16 == 0) {
+                ESP_LOGW(TAG, "The USB controller may send no playback packets to address %d "
+                         "(see Known issues in the driver's README)", addr);
+            }
             // Collect interfaces to notify BEFORE closing the device.
             // Must close the inspection handle first so device_create can re-open.
             uint8_t notify_ifaces[UAC2_MAX_AS_INTERFACES];
@@ -2978,9 +3027,7 @@ static esp_err_t uac2_host_device_disconnected(usb_device_handle_t dev_hdl)
         uac2_iface_t *iface = to_notify[i];
 
         // Stop active stream — callbacks see IDLE and stop resubmitting
-        portENTER_CRITICAL(&iface->state_lock);
-        iface->state = UAC2_IFACE_STATE_IDLE;
-        portEXIT_CRITICAL(&iface->state_lock);
+        stream_set_idle(iface);
 
         // Fire disconnect event exactly once (URB callbacks also race to fire this).
         // User MUST call uac2_host_device_close() from a separate task after receiving this.
@@ -3351,10 +3398,9 @@ static void device_destroy(uac2_device_t *dev)
  * Shutdown handler: stops every started stream (running, suspended, or ended
  * by a transfer error) before esp_restart(), so the device sees alt 0 before
  * the host goes away.
- * A self-powered device keeps VBUS across an ESP32 reset, and a miniDSP 2x4
- * HD reset mid-stream stays silent until it reboots (a reset with no stream
- * running is harmless). Linux gets the same order when audio apps close at
- * shutdown. Panics, watchdogs and the reset pin don't run shutdown handlers.
+ * A self-powered device doesn't notice an ESP32 reset and is left mid-stream.
+ * Linux gets the same order when audio apps close at shutdown. Panics,
+ * watchdogs and the reset pin don't run shutdown handlers.
  */
 static void stop_streams_on_restart(void)
 {
@@ -3934,7 +3980,7 @@ esp_err_t uac2_host_get_device_alt_param(uac2_host_device_handle_t handle,
             param->channels = as->nr_channels;
             param->bit_resolution = as->bit_resolution;
             param->sub_slot_size = as->sub_slot_size;
-            param->ep_max_packet_size = as->ep_max_packet_size;
+            param->ep_max_packet_size = ep_mps_bytes(as->ep_max_packet_size);
             param->ep_addr = as->ep_addr;
             param->fb_ep_addr = as->fb_ep_addr;
             release_iface_io_ref(iface);
@@ -4346,9 +4392,7 @@ static esp_err_t stream_stop_internal(uac2_iface_t *iface)
 
     uac2_device_t *dev = iface->parent;
 
-    portENTER_CRITICAL(&iface->state_lock);
-    iface->state = UAC2_IFACE_STATE_IDLE;
-    portEXIT_CRITICAL(&iface->state_lock);
+    stream_set_idle(iface);
 
     esp_err_t wait_err = stream_quiesce(iface, "Stream stop");
     if (wait_err != ESP_OK) {
@@ -4410,6 +4454,11 @@ esp_err_t uac2_host_device_write(uac2_host_device_handle_t handle,
     uac2_iface_t *iface = acquire_stream_io_ref(handle);
     if (!iface) return ESP_ERR_INVALID_STATE;
 
+    if (iface->dir != UAC2_STREAM_TX) {
+        release_iface_io_ref(iface);
+        return ESP_ERR_INVALID_ARG;
+    }
+
     if (!acquire_ringbuf_user(iface)) {
         release_iface_io_ref(iface);
         return ESP_ERR_INVALID_STATE;
@@ -4424,8 +4473,13 @@ esp_err_t uac2_host_device_write(uac2_host_device_handle_t handle,
         return ESP_ERR_INVALID_SIZE;
     }
 
-    BaseType_t ok = xRingbufferSend(iface->ringbuf, data, size,
-                                    pdMS_TO_TICKS(timeout_ms));
+    TickType_t start = xTaskGetTickCount();
+    TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
+    bool ok = false;
+    if (xSemaphoreTake(iface->ring.user_mutex, timeout) == pdTRUE) {
+        while (!(ok = ring_put(&iface->ring, data, size)) && ring_wait(iface, start, timeout)) {}
+        xSemaphoreGive(iface->ring.user_mutex);
+    }
 
     bool still_active = stream_is_active(iface);
     if (still_active) {
@@ -4436,7 +4490,7 @@ esp_err_t uac2_host_device_write(uac2_host_device_handle_t handle,
     atomic_fetch_sub(&iface->rw_users, 1);
     release_iface_io_ref(iface);
     if (!still_active) return ESP_ERR_INVALID_STATE;
-    return ok == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+    return ok ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 esp_err_t uac2_host_device_read(uac2_host_device_handle_t handle,
@@ -4449,29 +4503,29 @@ esp_err_t uac2_host_device_read(uac2_host_device_handle_t handle,
     uac2_iface_t *iface = acquire_stream_io_ref(handle);
     if (!iface) return ESP_ERR_INVALID_STATE;
 
+    if (iface->dir != UAC2_STREAM_RX) {
+        release_iface_io_ref(iface);
+        return ESP_ERR_INVALID_ARG;
+    }
+
     if (!acquire_ringbuf_user(iface)) {
         release_iface_io_ref(iface);
         return ESP_ERR_INVALID_STATE;
     }
 
-    size_t item_size = 0;
-    void *item = xRingbufferReceiveUpTo(iface->ringbuf, &item_size,
-                                        pdMS_TO_TICKS(timeout_ms), size);
+    TickType_t start = xTaskGetTickCount();
+    TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
+    uint32_t taken = 0;
+    if (xSemaphoreTake(iface->ring.user_mutex, timeout) == pdTRUE) {
+        while ((taken = ring_take(&iface->ring, data, size)) == 0 && ring_wait(iface, start, timeout)) {}
+        xSemaphoreGive(iface->ring.user_mutex);
+    }
 
-    esp_err_t ret;
-    bool still_active = stream_is_active(iface);
-    if (!still_active) {
-        if (item) vRingbufferReturnItem(iface->ringbuf, item);
-        *bytes_read = 0;
-        ret = ESP_ERR_INVALID_STATE;
-    } else if (!item) {
-        *bytes_read = 0;
-        ret = ESP_ERR_TIMEOUT;
+    esp_err_t ret = taken > 0 ? ESP_OK : ESP_ERR_TIMEOUT;
+    if (stream_is_active(iface)) {
+        *bytes_read = taken;
     } else {
-        memcpy(data, item, item_size);
-        vRingbufferReturnItem(iface->ringbuf, item);
-        *bytes_read = (uint32_t)item_size;
-        ret = ESP_OK;
+        ret = ESP_ERR_INVALID_STATE;
     }
 
     atomic_fetch_sub(&iface->rw_users, 1);
@@ -4555,7 +4609,7 @@ esp_err_t uac2_host_device_get_buffer_status(uac2_host_device_handle_t handle,
         return ESP_ERR_INVALID_STATE;
     }
 
-    uint32_t queued = ring_queued_bytes(iface);
+    uint32_t queued = atomic_load(&iface->ring.queued);
     uint32_t frame_bytes = (uint32_t)iface->channels * iface->sub_slot_size;
     if (iface->dir == UAC2_STREAM_TX && frame_bytes) queued -= queued % frame_bytes;
     if (queued > iface->ringbuf_size) queued = iface->ringbuf_size;
@@ -5018,11 +5072,7 @@ static esp_err_t stream_deactivate(uac2_iface_t *iface)
 {
     uac2_device_t *dev = iface->parent;
 
-    portENTER_CRITICAL(&iface->state_lock);
-    if (iface->state == UAC2_IFACE_STATE_ACTIVE) {
-        iface->state = UAC2_IFACE_STATE_SUSPENDING;
-    }
-    portEXIT_CRITICAL(&iface->state_lock);
+    stream_leave_active(iface, UAC2_IFACE_STATE_SUSPENDING);
 
     esp_err_t wait_err = stream_quiesce(iface, "Deactivate");
     if (wait_err != ESP_OK) {
@@ -5050,20 +5100,12 @@ esp_err_t uac2_host_device_suspend(uac2_host_device_handle_t handle)
     esp_err_t ret = acquire_locked_iface(handle, &iface);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "Invalid handle");
 
-    portENTER_CRITICAL(&iface->state_lock);
-    uac2_iface_state_t state = iface->state;
-    if (state == UAC2_IFACE_STATE_ACTIVE) {
-        iface->state = UAC2_IFACE_STATE_SUSPENDING;
-    }
-    portEXIT_CRITICAL(&iface->state_lock);
-
-    if (state == UAC2_IFACE_STATE_READY) {
+    if (!stream_leave_active(iface, UAC2_IFACE_STATE_SUSPENDING)) {
+        portENTER_CRITICAL(&iface->state_lock);
+        bool ready = iface->state == UAC2_IFACE_STATE_READY;
+        portEXIT_CRITICAL(&iface->state_lock);
         release_locked_iface(iface);
-        return ESP_OK;
-    }
-    if (state != UAC2_IFACE_STATE_ACTIVE) {
-        release_locked_iface(iface);
-        return ESP_ERR_INVALID_STATE;
+        return ready ? ESP_OK : ESP_ERR_INVALID_STATE;
     }
 
     ret = stream_deactivate(iface);
@@ -5080,7 +5122,7 @@ esp_err_t uac2_host_device_suspend(uac2_host_device_handle_t handle)
         return ret;
     }
 
-    stream_flush_ringbuf(iface);
+    ring_clear(&iface->ring);
     stream_reset_runtime_state(iface);
 
     portENTER_CRITICAL(&iface->state_lock);

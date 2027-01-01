@@ -281,7 +281,8 @@ static void writer_task(void *arg)
             }
             filled = true;
         }
-        esp_err_t err = uac2_host_device_write(w->dev, chunk, sizeof(chunk), 50);
+        // Longer than any test waits for it: the stream's end has to wake the writer
+        esp_err_t err = uac2_host_device_write(w->dev, chunk, sizeof(chunk), 10000);
         s_writer_loops++;
         s_writer_last_err = err;
         if (err == ESP_OK) {
@@ -468,6 +469,63 @@ static void test_reinstall_with_device_attached(void)
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_stop(dev));
     TEST_ASSERT_EQUAL(ESP_OK, close_iface(dev));
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_uninstall());
+}
+
+// Stand for ESP-IDF's enum.c and usbh.c. In a firmware the linker puts the guard
+// between the two (--wrap), which Apple's linker can't do.
+esp_err_t __wrap_enum_process(void);
+esp_err_t __wrap_usbh_devs_open(uint8_t addr, usb_device_handle_t *dev);
+esp_err_t __wrap_usbh_dev_close(usb_device_handle_t dev);
+
+static uint8_t s_enum_addr;         // next address to give, then the address given
+static uint8_t s_enum_used_addr;    // address of another device, or 0
+static int s_enum_open;
+
+esp_err_t __real_usbh_devs_open(uint8_t addr, usb_device_handle_t *dev)
+{
+    if (addr == 0 || addr != s_enum_used_addr) return ESP_ERR_NOT_FOUND;
+    *dev = (usb_device_handle_t)&s_enum_used_addr;
+    s_enum_open++;
+    return ESP_OK;
+}
+
+esp_err_t __real_usbh_dev_close(usb_device_handle_t dev)
+{
+    TEST_ASSERT_EQUAL_PTR(&s_enum_used_addr, dev);
+    s_enum_open--;
+    return ESP_OK;
+}
+
+esp_err_t __real_enum_process(void)
+{
+    usb_device_handle_t dev;
+    while (__wrap_usbh_devs_open(s_enum_addr, &dev) != ESP_ERR_NOT_FOUND) {
+        TEST_ASSERT_EQUAL(ESP_OK, __wrap_usbh_dev_close(dev));
+        s_enum_addr = s_enum_addr % 127 + 1;
+    }
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, __wrap_usbh_devs_open(0, &dev));
+    return ESP_OK;
+}
+
+static uint8_t enumerate(uint8_t next_addr, uint8_t used_addr)
+{
+    s_enum_addr = next_addr;
+    s_enum_used_addr = used_addr;
+    TEST_ASSERT_EQUAL(ESP_OK, __wrap_enum_process());
+    TEST_ASSERT_EQUAL(0, s_enum_open);
+    return s_enum_addr;
+}
+
+static void test_no_device_gets_an_address_that_is_a_multiple_of_16(void)
+{
+    for (int next = 1; next <= 127; next++) {
+        TEST_ASSERT_EQUAL(next % 16 ? next : next + 1, enumerate(next, 0));
+    }
+    TEST_ASSERT_EQUAL(18, enumerate(16, 17));
+    TEST_ASSERT_EQUAL(17, enumerate(15, 15));
+
+    usb_device_handle_t dev;
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, __wrap_usbh_devs_open(16, &dev));
 }
 
 static void test_uninstall_refused_while_interface_open(void)
@@ -719,14 +777,20 @@ static void test_teardown_after_channel_error(void)
 static void test_stop_gives_up_on_a_lost_channel(void)
 {
     static const uint8_t eps[] = { 0x01, 0x81 };
+    esp_err_t (*const end_stream[])(uac2_host_device_handle_t) = {
+        uac2_host_device_stop, uac2_host_device_suspend };
     for (int i = 0; i < 2; i++) {
         uint8_t addr = attach_and_install();
         uac2_host_device_handle_t dev = open_iface(addr, TX_IFACE);
         TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(dev, &k_tx_48k));
+        writer_t *w = &s_writer;
+        writer_start(w, dev);
         vTaskDelay(pdMS_TO_TICKS(50));
         fake_usb_lose_channel(eps[i]);
         vTaskDelay(pdMS_TO_TICKS(20));
-        TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, uac2_host_device_stop(dev));
+        TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, end_stream[i](dev));
+        writer_wait_end(w, 1000);
+        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, w->end_err);
         TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, uac2_host_device_close(dev));
         TEST_ASSERT_EQUAL(0, fake_usb_stats().halt_while_active);
         fake_usb_detach();
@@ -2183,6 +2247,10 @@ static void test_playback_and_capture_together(void)
     uac2_host_device_handle_t rx = open_iface(addr, RX_IFACE);
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(tx, &k_tx_48k));
     TEST_ASSERT_EQUAL(ESP_OK, uac2_host_device_start(rx, &k_rx_48k));
+    uint8_t frame[6] = {0};
+    uint32_t got = 0;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, uac2_host_device_write(rx, frame, sizeof(frame), 0));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, uac2_host_device_read(tx, frame, sizeof(frame), &got, 0));
     writer_t *w = &s_writer;
     writer_start(w, tx);
     fake_usb_clear_out_stats();
@@ -2635,6 +2703,7 @@ static void run_all_tests(void *arg)
     RUN_TEST(test_attached_device_reported_by_install_scan);
     RUN_TEST(test_device_attached_after_install_reported);
     RUN_TEST(test_reinstall_with_device_attached);
+    RUN_TEST(test_no_device_gets_an_address_that_is_a_multiple_of_16);
     RUN_TEST(test_uninstall_refused_while_interface_open);
     RUN_TEST(test_malformed_configuration_not_reported);
     RUN_TEST(test_uac1_device_not_reported);
