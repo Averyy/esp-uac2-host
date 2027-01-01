@@ -1,85 +1,81 @@
-# miniDSP 2x4 HD Simulator
+# miniDSP 2x4 HD simulator
 
-Full-fidelity ESP32-S3 TinyUSB device that replicates the real miniDSP 2x4 HD on USB. Composite device: UAC2 audio + HID vendor control.
+ESP32-S3 firmware (TinyUSB) that enumerates as a miniDSP 2x4 HD, with UAC2 audio and the HID control interface. Use it to test the driver, or software that controls a miniDSP over HID, between two boards without the real device.
 
-## Features
+## Compared with the real device
 
-- **UAC2 Audio**: Playback IF1 (alt 1 = 24-bit, alt 2 = 16-bit), explicit feedback EP 0x81
-- **HID Control**: IF4 with 64-byte vendor reports, full miniDSP command protocol
-- **AC Topology**: Matches real device — playback path (IT2→FU10→OT20) + capture path (IT1→FU11→OT22)
-- **HID Commands**: ReadHardwareId, ReadFlash, ReadFloats, SetVolume, SetMute, SetConfig, SetSource, WriteDSP, WriteBiquad, and 11 more
-- **EEPROM State**: Preset, source, volume, mute, serial number, mod tokens, DSP ID
-- **DSP Parameters**: WriteDSP/WriteBiquad store values, ReadFloats reads them back
-- **Fault Injection**: Config switch delay, empty HID response, dropped HID commands, command timeout (toggle via serial console). These act at the application level: packets are still ACKed on the bus, so none of them produces a USB NAK
-- **No-feedback test build**: optional build variant omits feedback endpoints on both playback alts, switches playback OUT endpoints to adaptive sync, drops the capture streaming alt, and exposes product string `miniDSP 2x4HD [sim no-fb]`. The host must play 44.1 kHz on it (adaptive endpoints need no feedback). The harness's 44.1 kHz streams are too short for the `PACKET SIZING CHECK` below, so on this rig only the 48 kHz streams get checked (nominal 48.0000)
-- **Channel-only FU test build**: optional build variant keeps the normal endpoints but removes playback master-channel mute/volume support so only channels 1 and 2 advertise those controls, and exposes product string `miniDSP 2x4HD [sim ch-only]`
-- **Control-hang test build** (`[sim ep0-hang]`): default descriptors, but the first GET CUR clock-valid request after boot is never answered and the simulator soft-disconnects 12 s later (one-shot per boot). Drives the host's control-timeout / orphaned-URB path
-- **Feedback drift test build** (`[sim fb-drift]`): default descriptors, but feedback reports 2 Hz above nominal (~42 ppm fast clock)
-- **Packet sizing check** (all builds): every 10 s of playback the simulator logs `PACKET SIZING CHECK PASS/FAIL`, comparing the host's average samples per packet (over 5000+ packets, ±0.0005) with the rate it asks for: the reported feedback, or the nominal rate without a feedback endpoint
+| | Simulator | Real miniDSP 2x4 HD |
+|---|---|---|
+| VID, PID, `bcdDevice` | 0x2752, 0x0011, 0x0185 | The same |
+| Configuration descriptor | 373 bytes, byte-identical to the captured one (checked at boot) | 373 bytes |
+| `bNumConfigurations` | 1 | 2. ESP-IDF uses the first |
+| Interfaces | 0 AudioControl, 1 playback, 2 capture, 3 DFU (stub), 4 HID | The same |
+| Playback | Alternate setting 1 with 24 bits, 2 with 16 bits, 44.1 and 48 kHz | The same |
+| Feedback | Endpoint 0x81, 4-byte 16.16, the active sample rate | The same format, its own clock |
+| Capture | Descriptors only. The firmware never sends audio | Stereo, 24 bits |
+| Volume | -90 to 0 dB in 1 dB steps | -127 to 0 dB in 1 dB steps |
 
-## Differences from Real miniDSP
+The playback path is input terminal 2, feature unit 10, output terminal 20. The capture path is input terminal 1, feature unit 11, output terminal 22.
 
-| Feature | Simulator | Real miniDSP |
-|---------|-----------|-------------|
-| PID | 0x0011 (same) | 0x0011 |
-| Config descriptor | 373 bytes, byte-identical (checked at boot) | 373 bytes |
-| bNumConfigurations | 1 | 2 (second configuration not captured; ESP-IDF enumerates configuration 1) |
-| Interfaces | AC, AS playback, AS capture, DFU stub, HID | Same |
-| Feedback | 4-byte 16.16 explicit feedback, driven from active sample rate | 4-byte 16.16 (hardware PLL) |
-| Audio data reception | Functional | Functional |
-| HID report descriptor | 28 bytes (captured from real device) | 28 bytes |
+## HID commands
+
+Interface 4 exchanges 64-byte vendor reports. Its 28-byte report descriptor is the one captured from a real device.
+
+- It answers 20 commands: `0x03` Reset, `0x04` WriteFlash, `0x05` ReadFlash, `0x13` WriteDSP, `0x14` ReadFloats, `0x17` SetMute, `0x19` BypassFilter, `0x1A` SetDisplayBrightness, `0x1B` SetDisplayIdleTime, `0x1E` SetDRE, `0x25` SetConfig, `0x27` CopyPreset, `0x30` WriteBiquad, `0x31` ReadHardwareId, `0x34` SetSource, `0x39` FirLoadStart, `0x3A` FirLoadData, `0x3B` ReloadDspParam, `0x3F` DiracBypass, `0x42` SetVolume.
+- It keeps the preset, source, volume, mute, serial number, mod tokens and DSP ID in a simulated EEPROM.
+- ReadFloats returns the values that WriteDSP and WriteBiquad stored.
 
 ## Building
+
+`PORT` is the board's UART port. [Wiring](../simple/README.md#wiring) is the same as for the simple simulator.
 
 ```sh
 cd simulators/minidsp-2x4hd
 idf.py set-target esp32s3
 idf.py build
-idf.py -p /dev/cu.usbmodem* flash monitor
+idf.py -p PORT flash monitor
 ```
 
-For the reduced no-feedback validation build:
+## Test profiles
+
+| Profile | Product string | What differs from the default build |
+|---|---|---|
+| `no-feedback` | `miniDSP 2x4HD [sim no-fb]` | No feedback endpoints, adaptive playback endpoints, no capture alternate setting |
+| `channel-only` | `miniDSP 2x4HD [sim ch-only]` | Playback mute and volume only on channels 1 and 2, not on the master |
+| `ep0-hang` | `miniDSP 2x4HD [sim ep0-hang]` | Never answers the first clock-valid request after boot. 12 s later it disconnects for 1 s, and then behaves normally until the next reboot |
+| `fb-drift` | `miniDSP 2x4HD [sim fb-drift]` | Feedback 2 Hz above the nominal rate (about 42 ppm) |
+
+Build a profile in its own folder with its own `sdkconfig`. After a change to a `.defaults` file, delete that `sdkconfig` first: the defaults only fill a new one.
 
 ```sh
 cd simulators/minidsp-2x4hd
-rm -rf build-no-feedback sdkconfig.no-feedback
 idf.py -B build-no-feedback -DSDKCONFIG=sdkconfig.no-feedback \
-  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.no-feedback.defaults" build flash monitor
+  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.no-feedback.defaults" build
+idf.py -B build-no-feedback -p PORT flash monitor
 ```
 
-That variant intentionally advertises no playback feedback endpoints and only capture alt 0, so it is not byte-identical to the real miniDSP. It validates host playback on adaptive endpoints without feedback: Tests 4 and 10 must stream 44.1 kHz on it and Test 7 must be able to start it at 16 bits (before driver v0.1.3 they expected `ESP_ERR_NOT_SUPPORTED`, which the driver now returns only for asynchronous endpoints without feedback; the Linux-target driver tests cover that case). The product string marker lets the host harness assert that this profile really enumerated before trusting the result.
+CI builds the default and every profile with ESP-IDF 5.4.
 
-For the playback channel-only feature-unit validation build:
+The [test harness](../../README.md#test-harness) recognizes a profile by the product string, and checks that the descriptors match it. What it expects:
 
-```sh
-cd simulators/minidsp-2x4hd
-rm -rf build-channel-only sdkconfig.channel-only
-idf.py -B build-channel-only -DSDKCONFIG=sdkconfig.channel-only \
-  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.channel-only.defaults" build flash monitor
-```
+- `no-feedback`: tests 4 and 10 stream at 44.1 kHz, and test 7 can start 44.1 kHz with 16 bits. These streams are too short for the packet sizing check, so only the 48 kHz streams are checked (48.0000).
+- `channel-only`: `mute_ch_map` and `volume_ch_map` without the master channel.
+- `ep0-hang`: on the first connection, the clock-valid request times out after 5 s, the next request is refused while it is pending, `close()` succeeds and a reopen is refused. After the simulator's disconnect the host frees the device (`ALL_FREE`) and enumerates it again. That connection runs the full suite.
+- `fb-drift`: the packet sizing check shows about 48.0020 samples per packet in the 48 kHz streams.
 
-That variant keeps the normal feedback-capable endpoints but changes the playback feature-unit descriptor and control handlers so master channel 0 is unsupported while channels 1 and 2 still support mute/volume. The product string marker lets the host harness assert the expected `mute_ch_map` / `volume_ch_map` shape before running control tests.
+## Packet sizing check
 
-For the control-hang and feedback-drift builds, use the same pattern with `ep0-hang` or `fb-drift`:
+Every 10 s of playback, the simulator logs `PACKET SIZING CHECK PASS` or `FAIL`, once the stream has 5000 packets. It compares the host's average samples per packet with the rate it asks for (its feedback, or the nominal rate without a feedback endpoint). The limit is 0.0005.
 
-```sh
-cd simulators/minidsp-2x4hd
-idf.py -B build-ep0-hang -DSDKCONFIG=sdkconfig.ep0-hang \
-  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ep0-hang.defaults" build flash monitor
-```
+## Serial console
 
-With `[sim ep0-hang]` the host harness runs its control-timeout live check on the first connection: the clock-valid request must time out (5 s), the next request must be refused while it is still pending, close must succeed, reopening must be refused, and after the simulator's soft disconnect the host must free the device (ALL_FREE) and see it re-enumerate. The fault is then disarmed, so the reconnection runs the full suite. With `[sim fb-drift]` the host runs the normal suite and the simulator's `PACKET SIZING CHECK` lines must read about 48.0020 samples/packet during the 48 kHz streams, not the nominal 48.0000.
+| Key | Effect |
+|---|---|
+| `1` | Switch on or off: discard received audio for 4.5 s after a HID SetConfig. The test harness never sends one |
+| `2` | Switch on or off: answer HID commands with an empty response |
+| `3` | Drop the next 3 HID commands without an answer |
+| `4` | Switch on or off: carry out HID commands but never answer them |
+| `s` | Show the state |
+| `h` | Show the keys |
 
-## Wiring
-
-Same three-cable setup as `simulators/simple/` — see its README for the diagram.
-
-## Serial Console
-
-Press `h` during operation for fault injection commands:
-- `1`: Toggle config switch delay (discard received audio for 4.5 s after a HID SetConfig command; the host harness never sends one)
-- `2`: Toggle empty HID response
-- `3`: Drop the next 3 HID commands (received, but never answered)
-- `4`: Toggle command timeout
-- `s`: Show simulator state
-- `h`: Show help
+These faults act above the USB level. Every packet is still acknowledged on the bus, so none of them produces a NAK.
