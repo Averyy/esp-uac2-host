@@ -18,7 +18,7 @@ Activate ESP-IDF first (`README.md`, "Building").
 - Parser: `IDF_PATH=~/esp/esp-idf test/host/run.sh`
 - Driver on a simulated USB bus: `test/host/driver/run.sh`, needs ESP-IDF 5.x
 - Harness on a board: `idf.py -p PORT build flash monitor`, for the ESP32-P4 see `README.md`
-- All firmware builds in CI: `gh workflow run build.yml --ref BRANCH`. A push starts only two of them.
+- All firmware builds in CI: `gh workflow run build.yml --ref BRANCH`. A push starts none.
 - Release: `docs/TODO-publish-component-registry.md`
 
 ## Traps

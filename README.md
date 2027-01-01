@@ -116,7 +116,7 @@ idf.py -B build-smoke -p PORT -DSDKCONFIG=build-smoke/sdkconfig \
 | `test/host/driver/run.sh` | 80 tests of the whole driver, 13 of them at High Speed: unplugs, control timeouts, failed endpoints, other descriptors, such as a Focusrite Scarlett Solo 3rd Gen's. They check the bytes on the simulated bus and the rules of the real USB Host Library. Takes about 30 s | ESP-IDF 5.x, activated |
 | `IDF_PATH=~/esp/esp-idf test/host/fuzz.sh -max_total_time=600` | Fuzzes the parser for 600 s | clang with libFuzzer (not Apple's), the ESP-IDF 5.x sources |
 
-CI runs the first two and builds the harness for the ESP32-S3 (ESP-IDF 5.4) and the ESP32-P4 (6.1), for every pull request and every push to `main` that changes more than documents. The other 14 firmware builds (more ESP-IDF versions, duplex, example, simulators) run only when the Build workflow is started by hand. CI doesn't run the fuzzer.
+CI runs the first two and builds the harness for the ESP32-S3 (ESP-IDF 5.4) and the ESP32-P4 (6.1), for every pull request that changes more than documents. A push to `main` starts nothing. The other 14 firmware builds (more ESP-IDF versions, duplex, example, simulators) run only when the Build workflow is started by hand. CI doesn't run the fuzzer.
 
 ## Simulators
 
