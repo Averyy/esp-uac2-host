@@ -4,7 +4,7 @@
 
 `averyy/usb_host_uac2` is an ESP-IDF component in C. It plays audio to and records audio from USB Audio Class 2.0 (UAC2) devices such as USB DACs, audio interfaces and miniDSP processors on an ESP32-S3 (Full Speed) or ESP32-P4 (High Speed).
 
-This file describes how to use version 0.3.1. [uac2_host.h](include/usb/uac2_host.h) documents every function, [CHANGELOG.md](CHANGELOG.md) lists the changes, and [llms.txt](https://github.com/Averyy/esp-uac2-host/blob/main/llms.txt) holds the API reference and the driver's internals.
+This file describes how to use version 0.4.0. [uac2_host.h](include/usb/uac2_host.h) documents every function, [CHANGELOG.md](CHANGELOG.md) lists the changes, and [llms.txt](https://github.com/Averyy/esp-uac2-host/blob/main/llms.txt) holds the API reference and the driver's internals.
 
 ## Supported hardware and formats
 
@@ -34,7 +34,7 @@ Not tested with a real device: other products, 3-byte feedback, adaptive and syn
 
 ```sh
 idf.py set-target esp32s3    # or esp32p4
-idf.py add-dependency "averyy/usb_host_uac2^0.3.1"
+idf.py add-dependency "averyy/usb_host_uac2^0.4.0"
 ```
 
 Add this to `sdkconfig.defaults` for playback ([Configuration](#configuration) has the other options):

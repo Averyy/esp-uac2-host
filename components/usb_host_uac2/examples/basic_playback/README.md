@@ -28,7 +28,7 @@ Run on hardware with a miniDSP 2x4 HD: 3-byte slots on an ESP32-S3, 4-byte slots
 Create a project from the published example:
 
 ```sh
-idf.py create-project-from-example "averyy/usb_host_uac2^0.3.1:basic_playback"
+idf.py create-project-from-example "averyy/usb_host_uac2^0.4.0:basic_playback"
 cd basic_playback
 ```
 

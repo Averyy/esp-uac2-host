@@ -16,7 +16,7 @@ This repository holds the driver, a hardware test harness, two device simulators
 
 ## Status
 
-Version 0.3.1 was released on 2026-12-31. It is tested on a miniDSP 2x4 HD: with an ESP32-S3 on ESP-IDF 5.4.0 and 6.0.3, and with an ESP32-P4 on ESP-IDF 6.1, up to 192 kHz. The most tested path is playing measurement sweeps through that device. No other UAC2 device has been tested. [Reports](components/usb_host_uac2/README.md#reporting-a-problem) are welcome, from devices that work and from those that don't.
+Version 0.4.0 was released on 2027-01-01. It is tested on a miniDSP 2x4 HD: with an ESP32-S3 on ESP-IDF 5.4.0 and 6.0.3, and with an ESP32-P4 on ESP-IDF 6.1, up to 192 kHz. The most tested path is playing measurement sweeps through that device. No other UAC2 device has been tested. [Reports](components/usb_host_uac2/README.md#reporting-a-problem) are welcome, from devices that work and from those that don't.
 
 ## Repository layout
 

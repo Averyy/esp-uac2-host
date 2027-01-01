@@ -4,7 +4,7 @@ Changes to `averyy/usb_host_uac2` per version. The format is based on [Keep a Ch
 
 Short names stand for the full ones: `start()` for `uac2_host_device_start()`, `install()` and `uninstall()` for `uac2_host_install()` and `uac2_host_uninstall()`.
 
-## [Unreleased]
+## [0.4.0] - 2027-01-01
 
 ### Added
 

@@ -2,7 +2,7 @@
 
 Open work, not planned for a version. Read this before you change how the driver finds or sets a device's clock.
 
-## Limit in 0.3.1
+## Limit in 0.4.0
 
 `resolve_clock_source()` picks one clock source per device and stores it in `dev->clock_source_id`. It starts at the first output terminal that names a clock, and follows a clock selector through its first input pin, because it can't ask for the active one at that point. Every interface uses that clock.
 

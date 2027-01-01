@@ -1,13 +1,13 @@
 # Progress
 
-What was tested, what is open, and measurements that still matter, as of 2026-12-31 (version 0.3.1). For the changes per version read the [CHANGELOG](components/usb_host_uac2/CHANGELOG.md), for limits and known issues the [component README](components/usb_host_uac2/README.md#limits).
+What was tested, what is open, and measurements that still matter, as of 2027-01-01 (version 0.4.0). For the changes per version read the [CHANGELOG](components/usb_host_uac2/CHANGELOG.md), for limits and known issues the [component README](components/usb_host_uac2/README.md#limits).
 
 ## Status
 
 - 0.3.0 was released on 2026-12-28 (commit `94acd10`, tag `v0.3.0`) on GitHub and in the ESP Component Registry. All 15 CI jobs passed.
 - The published package was checked in two projects: a new ESP-IDF 6.0.3 project from the registry example builds without warnings with `espressif/usb` 1.7.0, and minidsp-open builds and runs with it.
 - 0.3.1 followed on 2026-12-31 with one fix.
-- Not released yet: the ESP32-P4 and High Speed, the start guard, the address guard, and the driver's own ring buffer.
+- 0.4.0 followed on 2027-01-01 with the ESP32-P4 and High Speed, a cure for two faults of the USB controller, and the driver's own ring buffer.
 
 ## Tested on hardware
 
@@ -19,13 +19,13 @@ Board: ESP32-S3-DevKitC-1. "Audible" means recorded with a UMIK-1 measurement mi
 
 | Version, date | Build | Result |
 |---|---|---|
-| After 0.3.1, 2027-01-01 | Harness, smoke and duplex profiles on ESP-IDF 6.0.3, smoke profile on 5.4.0 | Every test passes, no missed frame in any playback test. Playback with capture misses 12 frames in the first second, because the harness's task runs above the driver's and fills an empty ring buffer, and none after it |
-| After 0.3.1, 2027-01-01 | Test program that compares every recorded sample with the tone it played, ESP-IDF 6.0.3, 48 kHz / 24 bits with capture, HID commands and log output, while two tasks read flash and PSRAM, 30 minutes | No packet lost, none of 180,010 blocks with a fault |
-| After 0.3.1, 2027-01-01 | The same program: 44.1 kHz / 16 bits, 1,426 starts, 100 random starts, stops, suspends and resumes, 30 disconnects by switching the port off | No fault, no memory lost. While one recording runs, the tone comes the same time after `get_audio_start_time()` in every start, to 0.06 ms |
-| After 0.3.1, 2027-01-01 | The same load for 10 minutes with ESP-IDF's default optimization (`-Og`) | No packet lost, none of 60,011 blocks with a fault |
-| After 0.3.1, 2027-01-01 | The same program with 2 transfers of 1 ms, 48 and 44.1 kHz, 20 s each under the same load | None lost, 2 ms in flight. From `write()` to the same audio in `read()` through the 2x4 HD: 13.7 to 14.7 ms |
-| After 0.3.1, 2027-01-01 | The same program: playback and capture after every connection, 140 connections by switching the port off and on | Every stream ran. ESP-IDF skipped the addresses 16, 32, ... 112. Without the address guard, playback sent nothing at these 7 ([details](docs/bug-usb-address-16.md)) |
-| After 0.3.1, 2026-12-31 | The same program: HID transfers submitted on purpose so that they start at the end of a USB frame | 0.3.1 lost the HID endpoint in 5 of 12 runs. With the start guard, none in 18 runs with 188,000 transfers ([details](docs/bug-usb-channel-start.md)) |
+| 0.4.0, 2027-01-01 | Harness, smoke and duplex profiles on ESP-IDF 6.0.3, smoke profile on 5.4.0 | Every test passes, no missed frame in any playback test. Playback with capture misses 12 frames in the first second, because the harness's task runs above the driver's and fills an empty ring buffer, and none after it |
+| 0.4.0, 2027-01-01 | Test program that compares every recorded sample with the tone it played, ESP-IDF 6.0.3, 48 kHz / 24 bits with capture, HID commands and log output, while two tasks read flash and PSRAM, 30 minutes | No packet lost, none of 180,010 blocks with a fault |
+| 0.4.0, 2027-01-01 | The same program: 44.1 kHz / 16 bits, 1,426 starts, 100 random starts, stops, suspends and resumes, 30 disconnects by switching the port off | No fault, no memory lost. While one recording runs, the tone comes the same time after `get_audio_start_time()` in every start, to 0.06 ms |
+| 0.4.0, 2027-01-01 | The same load for 10 minutes with ESP-IDF's default optimization (`-Og`) | No packet lost, none of 60,011 blocks with a fault |
+| 0.4.0, 2027-01-01 | The same program with 2 transfers of 1 ms, 48 and 44.1 kHz, 20 s each under the same load | None lost, 2 ms in flight. From `write()` to the same audio in `read()` through the 2x4 HD: 13.7 to 14.7 ms |
+| 0.4.0, 2027-01-01 | The same program: playback and capture after every connection, 140 connections by switching the port off and on | Every stream ran. ESP-IDF skipped the addresses 16, 32, ... 112. Without the address guard, playback sent nothing at these 7 ([details](docs/bug-usb-address-16.md)) |
+| 0.4.0, 2026-12-31 | The same program: HID transfers submitted on purpose so that they start at the end of a USB frame | 0.3.1 lost the HID endpoint in 5 of 12 runs. With the start guard, none in 18 runs with 188,000 transfers ([details](docs/bug-usb-channel-start.md)) |
 | 0.3.1, 2026-12-31 | minidsp-open, ESP-IDF 6.0.3, `espressif/usb` 1.7.0 | False timeout at a stop, with the moment in which it can happen stretched to 12 ms: 7 of 8 stops with the code of 0.3.0, 0 of 20 with 0.3.1. The Linux tests can't show it, because they run on one core |
 | 0.3.0, 2026-12-28 | Harness, smoke profile, ESP-IDF 5.4.0, 44.1 and 48 kHz | Every test passes, no missed frame. Every tone audible from start to end, 27 to 42 dB over the room |
 | 0.3.0, 2026-12-28 | Harness, duplex profile, ESP-IDF 6.0.3, `espressif/usb` 1.7.0 | Every test passes, every tone audible. 30 s of playback with capture missed 11 frames in the first second and none after it |
@@ -41,7 +41,7 @@ Board: ESP32-S3-DevKitC-1. "Audible" means recorded with a UMIK-1 measurement mi
 
 ### ESP32-P4, High Speed
 
-Board: Waveshare ESP32-P4-ETH, chip revision 3.2. ESP-IDF 6.1, `espressif/usb` 1.7.0, driver after 0.3.1 with its own ring buffer, 2026-12-31. No speakers were connected: the 2x4 HD's capture stream carries its four outputs, and a test program compared every recorded sample with the two tones it played. "Lost" means packets lost in either direction.
+Board: Waveshare ESP32-P4-ETH, chip revision 3.2. ESP-IDF 6.1, `espressif/usb` 1.7.0, driver 0.4.0, 2026-12-31 and 2027-01-01. No speakers were connected: the 2x4 HD's capture stream carries its four outputs, and a test program compared every recorded sample with the two tones it played. "Lost" means packets lost in either direction.
 
 | Test | Result |
 |---|---|
